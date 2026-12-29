@@ -1,0 +1,7 @@
+#!/bin/sh
+set -e
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    # Tasks that are running go on.
+    deb-systemd-invoke stop easyvisor-web.service easyvisor-runner.service || true
+fi
+exit 0

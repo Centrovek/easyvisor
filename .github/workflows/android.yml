@@ -1,0 +1,92 @@
+# Builds the Android app, tries it on an emulated phone, and keeps the APK for 30 days.
+# Only when the app itself changes, or by hand: it takes several minutes each time.
+# Run by hand on main, it also makes a signed release, if the repository has a key for that (mobile/README.md).
+name: Android app
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ['mobile/**', '.github/workflows/android.yml', 'client/src/lib/inapp.ts', 'client/src/lib/back.ts', 'client/src/web/**']
+permissions:
+  contents: read
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: client/package-lock.json }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21, cache: gradle }
+      - name: Build the pages
+        working-directory: client
+        run: npm ci && npm run build:app
+      - name: Build the app
+        working-directory: mobile/android
+        run: ./gradlew --no-daemon assembleDebug assembleDebugAndroidTest assembleRelease lintDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: easyvisor-android, path: mobile/android/app/build/outputs/apk/debug/app-debug.apk, retention-days: 30 }
+      - name: Start an emulated phone
+        env: { ANDROID_AVD_HOME: '${{ runner.temp }}/avd' } # otherwise avdmanager and the emulator look in different folders
+        run: |
+          mkdir -p "$ANDROID_AVD_HOME"
+          # the emulated phone needs more room than GitHub's machine has left: remove tools this build doesn't use
+          sudo rm -rf "$ANDROID_HOME/ndk" /usr/share/dotnet /opt/ghc && df -h "$RUNNER_TEMP" | tail -1
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          tools=$ANDROID_HOME/cmdline-tools/latest/bin image='system-images;android-35;google_apis;x86_64'
+          yes | $tools/sdkmanager --install emulator platform-tools "$image" > /dev/null
+          echo no | $tools/avdmanager create avd -n phone -k "$image" -d pixel_6
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          nohup $ANDROID_HOME/emulator/emulator -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          for i in $(seq 100); do
+            [ "$($ANDROID_HOME/platform-tools/adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && exit 0
+            kill -0 $! 2>/dev/null || break
+            sleep 3
+          done
+          tail -40 "$RUNNER_TEMP/emulator.log"; exit 1
+      - name: Try the app on it
+        run: mobile/test/emulator.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: emulator-test, path: mobile/test/out, retention-days: 7 }
+  release:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+    steps:
+      - name: Without a key there is no release
+        if: env.KEYSTORE == ''
+        run: echo "::notice::No signed release, because the secret ANDROID_KEYSTORE is not set."
+      - uses: actions/checkout@v4
+        if: env.KEYSTORE != ''
+      - uses: actions/setup-node@v4
+        if: env.KEYSTORE != ''
+        with: { node-version: 22, cache: npm, cache-dependency-path: client/package-lock.json }
+      - uses: actions/setup-java@v4
+        if: env.KEYSTORE != ''
+        with: { distribution: temurin, java-version: 21, cache: gradle }
+      - name: Build the pages
+        if: env.KEYSTORE != ''
+        working-directory: client
+        run: npm ci && npm run build:app
+      - name: Build and sign the app
+        if: env.KEYSTORE != ''
+        working-directory: mobile/android
+        env:
+          EASYVISOR_KEYSTORE: ${{ runner.temp }}/release.jks
+          EASYVISOR_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          trap 'rm -f "$EASYVISOR_KEYSTORE"' EXIT
+          base64 -d <<< "$KEYSTORE" > "$EASYVISOR_KEYSTORE"
+          ./gradlew --no-daemon assembleRelease
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk
+      - uses: actions/upload-artifact@v4
+        if: env.KEYSTORE != ''
+        with: { name: easyvisor-android-release, path: mobile/android/app/build/outputs/apk/release/app-release.apk, retention-days: 90 }

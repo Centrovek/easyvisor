@@ -1,0 +1,17 @@
+{
+  "name": "Light",
+  "description": "Dark text on light grey, for bright rooms",
+  "tokens": {
+    "bg": "#f3f5f8", "panel": "#ffffff", "panel2": "#eef1f5", "line": "#d6dce4",
+    "text": "#18202a", "mute": "#5d6876", "acc": "#1f6feb", "acc2": "#7c3aed",
+    "chart-1": "#257de0", "chart-2": "#f47230", "chart-3": "#00b894", "chart-4": "#6a4ce2",
+    "ok": "#1a9f63", "warn": "#c27d0e", "bad": "#d93636",
+    "ok-text": "#137a4b", "warn-text": "#8a5a07", "bad-text": "#b42323", "bad-bg": "#fde8e8",
+    "dot-off": "#000000", "dot-lost": "#d93636", "dot-lost-ring": "#000000",
+    "scrim": "#18202a66", "shadow": "#18202a33",
+    "row-line": "#0000000d", "row-hover": "#0000000a", "hover": "#00000012",
+    "run-bg": "#d7f5e6", "run-fg": "#0f6b42", "move-bg": "#dce9fd", "move-fg": "#1a4fa8",
+    "stop-bg": "#e3e7ec", "stop-fg": "#5d6876",
+    "vm-bg": "#cfe1fb", "vm-fg": "#1a4fa8", "ct-bg": "#f3d9f7", "ct-fg": "#8a2a9b"
+  }
+}

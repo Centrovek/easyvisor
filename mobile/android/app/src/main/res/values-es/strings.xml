@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="intro">Tus servidores Proxmox VE. Un nodo basta para todo su clúster.</string>
+    <string name="alpha">Versión alfa sin probar. Pruébala primero con un servidor de pruebas.</string>
+    <string name="add_server">Añadir un servidor</string>
+    <string name="address_hint">Dirección, por ejemplo 10.0.0.10</string>
+    <string name="name_hint">Nombre (opcional)</string>
+    <string name="connect">Conectar</string>
+    <string name="connecting">Conectando con %1$s…</string>
+    <string name="cancel">Cancelar</string>
+    <string name="save">Guardar</string>
+    <string name="back">Volver</string>
+    <string name="rename">Cambiar nombre</string>
+    <string name="remove">Quitar</string>
+    <string name="remove_title">¿Quitar %1$s?</string>
+    <string name="remove_text">Solo esta aplicación lo olvida, con su sesión y su certificado. Nada cambia en el servidor.</string>
+    <string name="more_for">Más para %1$s</string>
+    <string name="not_added">No se añadió</string>
+    <string name="bad_address">Esa dirección no sirve. Hace falta un nombre o una dirección IP; las conexiones usan siempre HTTPS.</string>
+    <string name="no_answer">%1$s no responde. Comprueba la dirección y que este teléfono esté en la misma red o VPN.</string>
+    <string name="no_https">%1$s responde, pero no con HTTPS.</string>
+    <string name="not_proxmox">%1$s responde, pero no es Proxmox VE.</string>
+    <string name="trust_title">¿Es este tu servidor?</string>
+    <string name="trust_text">Este teléfono no conoce el certificado de %1$s. Es normal en Proxmox VE, que crea los suyos. Compara esta huella SHA-256 con la del servidor (Sistema, Certificados, pve-ssl.pem) y acéptala solo si coinciden.</string>
+    <string name="changed_title">El certificado ha cambiado</string>
+    <string name="changed_text">%1$s muestra otro certificado que el aceptado. Ocurre cuando Proxmox VE lo renueva, tras una reinstalación o cuando otro responde en su lugar. Compara esta huella SHA-256 con la del servidor antes de aceptarla.</string>
+    <string name="cert_until">Válido hasta el %1$s</string>
+    <string name="trust">Coincide</string>
+    <string name="saving">Guardando…</string>
+    <string name="saved">Guardado</string>
+    <string name="not_saved">No se guardó: %1$s</string>
+    <string name="no_app">Ninguna aplicación de este teléfono puede hacerlo.</string>
+    <string name="old_webview">Android System WebView es demasiado antiguo para Easyvisor. Actualízalo en Play Store y vuelve a abrir la aplicación.</string>
+</resources>

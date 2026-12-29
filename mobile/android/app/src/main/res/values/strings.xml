@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name" translatable="false">Easyvisor</string>
+    <string name="intro">Your Proxmox VE servers. One node is enough for its whole cluster.</string>
+    <string name="alpha">Untested alpha. Try it with a test server first.</string>
+    <string name="add_server">Add a server</string>
+    <string name="address_hint">Address, such as 10.0.0.10</string>
+    <string name="name_hint">Name (optional)</string>
+    <string name="connect">Connect</string>
+    <string name="connecting">Connecting to %1$s…</string>
+    <string name="cancel">Cancel</string>
+    <string name="save">Save</string>
+    <string name="back">Back</string>
+    <string name="rename">Rename</string>
+    <string name="remove">Remove</string>
+    <string name="remove_title">Remove %1$s?</string>
+    <string name="remove_text">Only this app forgets it, with its login and certificate. Nothing changes on the server.</string>
+    <string name="more_for">More for %1$s</string>
+    <string name="not_added">Not added</string>
+    <string name="bad_address">That isn’t an address the app can use. It needs a name or an IP address; connections always use HTTPS.</string>
+    <string name="no_answer">%1$s doesn’t answer. Check the address, and that this phone is on the same network or VPN.</string>
+    <string name="no_https">%1$s answers, but not with HTTPS.</string>
+    <string name="not_proxmox">%1$s answers, but it isn’t Proxmox VE.</string>
+    <string name="trust_title">Is this your server?</string>
+    <string name="trust_text">This phone doesn’t know the certificate of %1$s. That is normal for Proxmox VE, which makes its own. Compare this SHA-256 fingerprint with the one on the server (System, Certificates, pve-ssl.pem), and accept it only if they match.</string>
+    <string name="changed_title">The certificate has changed</string>
+    <string name="changed_text">%1$s shows another certificate than the one you accepted. That happens when Proxmox VE renews it, after a reinstall, or when someone else answers in its place. Compare this SHA-256 fingerprint with the one on the server before you accept it.</string>
+    <string name="cert_until">Valid until %1$s</string>
+    <string name="trust">It matches</string>
+    <string name="saving">Saving…</string>
+    <string name="saved">Saved</string>
+    <string name="not_saved">Not saved: %1$s</string>
+    <string name="no_app">No app on this phone can do that.</string>
+    <string name="old_webview">Android System WebView is too old for Easyvisor. Update it in the Play Store, then open the app again.</string>
+</resources>

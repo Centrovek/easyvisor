@@ -1,0 +1,3532 @@
+#!/usr/bin/perl
+# The Easyvisor agent: does on a Proxmox VE node what the
+# Proxmox API can't. This is the "user run" method: Easyvisor starts it in a
+# node shell, as the person who opened that shell, and talks to it over the
+# shell's own connection. Nothing listens on the network.
+#
+#   easyvisor-agent run       serve Easyvisor over this terminal
+#   easyvisor-agent shell ID [SECONDS WAIT]
+#                             open a shell that outlives this terminal, or go back to it
+#   easyvisor-agent roll      this node's part of a rolling upgrade; systemd runs it
+#   easyvisor-agent job       work that goes on as a Proxmox task; the agent starts it itself
+#   easyvisor-agent newnode   a reinstalled node's part of joining again, over SSH
+#   easyvisor-agent version   print the version
+#
+# Messages are lines. To Easyvisor: byte 0x1e, "EV:", base64 of a JSON object.
+# From Easyvisor: base64 of a JSON object, { id, do, ... }. Only the actions in
+# %ACTIONS are accepted; there is no way to send a command.
+package EasyvisorAgent;
+
+use strict;
+use warnings;
+use Errno qw(EINTR EAGAIN);
+use Fcntl qw(F_GETFL F_SETFL F_SETFD O_NONBLOCK O_RDWR O_NOCTTY);
+use IO::Socket::UNIX;
+use JSON::PP ();
+use MIME::Base64 qw(encode_base64 decode_base64);
+use POSIX ();
+
+our $VERSION = '0.8.20';
+
+# Changed by the tests only.
+our $CT_DIR = '/etc/pve/local/lxc';
+our $LXC_DIR = '/var/lib/lxc';
+our $LOCK_DIR = '/run';
+our $PCT = '/usr/sbin/pct';
+our $PVESM = '/usr/sbin/pvesm';
+our $IDLE = 15 * 60;
+our $SELF = $0;
+our $VMLIST = '/etc/pve/.vmlist';
+our $SCRIPTS = 'https://raw.githubusercontent.com/community-scripts';
+our $ICONS = 'https://cdn.jsdelivr.net/gh/selfhst/icons@main';
+our $SCRIPT_DIR = '/usr/local/community-scripts';    # where the scripts keep their own settings on a node
+our $SHELL_DIR;    # where kept shells have their sockets; see shell_dir()
+our $IS_ROOT = sub { $> == 0 };
+
+our $APART;    # see run_quiet()
+my $MAX_LINE = 64 * 1024;
+my $json = JSON::PP->new->utf8->canonical;
+
+our %ACTIONS = (unlock => \&unlock, fsck => \&fsck, shells => \&shells, end_shell => \&end_shell,
+    roll_check => \&roll_check, roll_join => \&roll_join, roll_start => \&roll_start, roll_status => \&roll_status, roll_ask => \&roll_ask,
+    script => \&script,
+    node_save => \&node_save, node_saved => \&node_saved, node_mark => \&node_mark, node_take => \&node_take, node_ceph => \&node_ceph, node_clear => \&node_clear,
+    host_look => \&host_look, host_join => \&host_join, node_put => \&node_put, node_find => \&node_find, node_pack => \&node_pack, node_vote => \&node_vote, node_update => \&node_update);
+
+# ---- Actions -------------------------------------------------------------------
+
+# The lock on a container of this node: a name, '' for none, undef if it isn't here.
+sub lock_of {
+    my ($vmid) = @_;
+    open(my $fh, '<', "$CT_DIR/$vmid.conf") or return undef;
+    while (my $line = <$fh>) {
+        last if $line =~ /^\[/;    # snapshots follow, with settings of their own
+        return $1 if $line =~ /^lock:\s*(\S+)/;
+    }
+    return '';
+}
+
+sub check_vmid {
+    my ($vmid) = @_;
+    die "That isn't a container ID.\n" if $vmid !~ /\A[1-9][0-9]{2,8}\z/;
+}
+
+sub need_root {
+    my ($what) = @_;
+    return if $IS_ROOT->();
+    my $me = getpwuid($>) // $>;
+    die "$what needs root, and the agent runs as $me on this node.\n";
+}
+
+sub unlock {
+    my ($p) = @_;
+    my ($vmid, $expected) = ($p->{vmid} // '', $p->{lock} // '');
+    check_vmid($vmid);
+    die "That isn't a lock name.\n" if $expected !~ /\A[a-z-]{1,32}\z/;
+    need_root('Unlocking a container');
+
+    my $lock = lock_of($vmid);
+    die "Container $vmid isn't on this node.\n" if !defined $lock;
+    return { was => undef } if $lock eq '';
+    die "Container $vmid is now locked for something else ($lock, not $expected).\n" if $lock ne $expected;
+
+    my ($code, $out) = run_child($^X, $SELF, 'task', 'unlock', $vmid);
+    my $task = $code != 3;    # 3: Proxmox couldn't record a task, and nothing ran
+    ($code, $out) = run_child($PCT, 'unlock', $vmid) if !$task;
+
+    my $left = lock_of($vmid);
+    if (!defined $left || $left ne '') {
+        $out =~ s/\s+\z//;
+        note("unlocking container $vmid ($lock) failed");
+        die 'Proxmox did not remove the lock' . ($out ne '' ? ": $out" : '') . ".\n";
+    }
+    note("unlocked container $vmid ($lock)");
+    return { was => $lock, task => $task ? JSON::PP::true : JSON::PP::false };
+}
+
+# Check a container's filesystem, and repair what can be repaired without
+# asking. This can take long, so it only starts here: it runs as a Proxmox task,
+# whatever happens to this connection, and Easyvisor follows that task.
+sub fsck {
+    my ($p) = @_;
+    my ($vmid, $disk, $force) = ($p->{vmid} // '', $p->{disk} // 'rootfs', $p->{force} ? 1 : 0);
+    check_vmid($vmid);
+    die "That isn't a container's disk.\n" if $disk !~ /\A(?:rootfs|mp[0-9]{1,3})\z/;
+    need_root("Checking a container's filesystem");
+    my $lock = lock_of($vmid);
+    die "Container $vmid isn't on this node.\n" if !defined $lock;
+    die "Container $vmid is locked ($lock).\n" if $lock ne '';
+
+    my $upid = start_task('the check', {}, 'fsck', $vmid, $disk, $force);
+    note("checking the filesystem of container $vmid ($disk)");
+    return { upid => $upid };
+}
+
+# ---- Running commands ----------------------------------------------------------
+
+# Run a command to its end, whatever happens to the terminal: it gets a session
+# of its own, so closing the browser doesn't stop a change halfway.
+sub run_child {
+    my @cmd = @_;
+    pipe(my $r, my $w) or die "Can't start a command: $!\n";
+    my $pid = fork() // die "Can't start a command: $!\n";
+    if (!$pid) {
+        close $r;
+        POSIX::setsid();
+        $SIG{$_} = 'DEFAULT' for qw(HUP TERM INT PIPE);
+        open(STDIN, '<', '/dev/null');
+        open(STDOUT, '>&', $w);
+        open(STDERR, '>&', $w);
+        { no warnings 'exec'; exec { $cmd[0] } @cmd; }
+        print STDERR "Can't run $cmd[0]: $!";
+        POSIX::_exit(127);
+    }
+    close $w;
+    my $out = '';
+    while (1) {
+        my $n = sysread($r, my $buf, 4096);
+        next if !defined $n && $! == EINTR;
+        last if !$n;
+        $out = substr($out . $buf, -4000);
+    }
+    while (waitpid($pid, 0) != $pid) { last if $! != EINTR; }
+    return ($? >> 8 || ($? & 127 ? 128 : 0), $out);
+}
+
+# Start "easyvisor-agent task ..." on its own, whatever happens to this
+# connection. Returns the ID of the Proxmox task it became.
+sub start_task {
+    my ($name, $env, @args) = @_;
+    pipe(my $r, my $w) or die "Can't start $name: $!\n";
+    my $pid = fork() // die "Can't start $name: $!\n";
+    if (!$pid) {    # fork twice, so nobody has to wait for it
+        close $r;
+        POSIX::setsid();
+        $SIG{$_} = 'DEFAULT' for qw(TERM INT PIPE);
+        $SIG{HUP} = 'IGNORE';
+        open(STDIN, '<', '/dev/null');
+        open(STDOUT, '>', '/dev/null');
+        open(STDERR, '>&', $w);
+        POSIX::_exit(0) if fork();
+        # The task's ID comes back through the pipe, or what went wrong; the task keeps its output.
+        fcntl($w, Fcntl::F_SETFD(), 0);
+        $ENV{$_} = $env->{$_} for keys %$env;
+        no warnings 'exec';
+        exec($^X, $SELF, 'task', @args, fileno($w));
+        POSIX::_exit(127);
+    }
+    close $w;
+    waitpid($pid, 0);
+    my $out = '';
+    while ($out !~ /^UPID:\S+\n/m && length $out < 20000) {
+        my $n = sysread($r, $out, 4096, length $out);
+        next if !defined $n && $! == EINTR;
+        last if !$n;
+    }
+    die "Proxmox couldn't start $name as a task" . ($out =~ /(\S.*)/ ? ": $1" : '') . ".\n" if $out !~ /^(UPID:\S+)\n/m;
+    return $1;
+}
+
+# Become a Proxmox task that runs $code, and tell $to its ID. False if Proxmox couldn't.
+sub as_task {
+    my ($type, $id, $to, $code) = @_;
+    my $upid = eval {
+        require PVE::RPCEnvironment;
+        PVE::RPCEnvironment->setup_default_cli_env();
+        # Proxmox repeats a task's error on STDERR before it writes it to the log. Nobody
+        # listens there once the task's ID is told, and the log would only say "broken pipe".
+        if ($to) { open(STDERR, '>', '/dev/null') or die "Can't open /dev/null: $!\n"; }
+        PVE::RPCEnvironment::get()->fork_worker($type, $id, 'root@pam', sub {
+            my ($upid) = @_;
+            if ($to) { print $to "$upid\n"; close $to; }
+            $code->();
+        });
+    };
+    if (!$upid && $to) { local $SIG{PIPE} = 'IGNORE'; print $to $@; }
+    return $upid;
+}
+
+# Run a command and pass its output on. Returns its exit code, and whether it
+# said that fsck repaired everything.
+sub run_shown {
+    my (@cmd) = @_;
+    my $pid = open(my $out, '-|') // die "Can't start $cmd[0]: $!\n";
+    if (!$pid) { open(STDERR, '>&', STDOUT); { no warnings 'exec'; exec { $cmd[0] } @cmd; } POSIX::_exit(127); }
+    my $fixed = 0;
+    while (my $l = <$out>) { print $l; $fixed = 1 if $l =~ /\bfsck\b.*failed: exit code [123]\s*\z/; }
+    close $out;
+    return ($? >> 8 || ($? ? 128 : 0), $fixed);
+}
+
+# Run in a process of its own: do the work as a Proxmox task, so it shows in the
+# task list. Exits with 3 if that can't be done and nothing ran.
+sub task {
+    my ($what, $vmid, $disk, $force, $tell) = @_;
+    $what //= '';
+    return upgrade_task() if $what eq 'upgrade';
+    return script_task($vmid, $disk) if $what eq 'script';
+    return 2 if ($vmid // '') !~ /\A[1-9][0-9]{2,8}\z/;
+    my ($type, $title, $to, @cmd);
+    if ($what eq 'unlock') {
+        ($type, $title, @cmd) = ('ctunlock', "Unlocking container $vmid for Easyvisor", $PCT, 'unlock', $vmid);
+    } elsif ($what eq 'fsck' && ($disk // '') =~ /\A(?:rootfs|mp[0-9]{1,3})\z/ && ($tell // '') =~ /\A[0-9]+\z/) {
+        ($type, $title, @cmd) = ('ctfsck', "Checking the filesystem of container $vmid ($disk) for Easyvisor", $PCT, 'fsck', $vmid, '--device', $disk, $force ? ('--force', 1) : ());
+        open($to, '>&=', $tell) or return 3;
+        $to->autoflush(1);
+    } else {
+        return 2;
+    }
+    my $upid = as_task($type, $vmid, $to, sub {
+        print "$title\n";
+        my ($code, $fixed) = run_shown(@cmd);
+        # fsck's own exit codes 1 to 3 mean that it repaired everything, but pct calls that a failure.
+        if ($what eq 'fsck' && $code && $fixed) { print "The filesystem had errors, and they are repaired.\n"; $code = 0; }
+        die "pct $what failed: exit code $code\n" if $code;
+    });
+    return $upid ? 0 : 3;
+}
+
+# The same for a node's upgrade (see "Rolling upgrades"). This one waits for the end, and says how it went.
+sub upgrade_task {
+    my $lock = upgrade_lock() or do { print "EV-FAILED another upgrade is running\n"; return 1; };
+    pipe(my $r, my $w) or return 3;
+    my $upid = eval {
+        require PVE::RPCEnvironment;
+        PVE::RPCEnvironment->setup_default_cli_env();
+        PVE::RPCEnvironment::get()->fork_worker('evupgrade', undef, 'root@pam', sub {
+            print "Installing updates for Easyvisor's rolling upgrade\n";
+            my $ok = eval { upgrade(); 1 };
+            my $why = $@;
+            chomp $why;
+            syswrite($w, $ok ? "ok\n" : "$why\n");
+            die "$why\n" if !$ok;
+        });
+    };
+    close $w;
+    my $how = <$r>;
+    print "\nEV-UPID $upid\n" if $upid;
+    if (!defined $how) {    # the worker never got as far as saying anything
+        return 3 if !$upid;
+        print "EV-FAILED it was interrupted\n";
+        return 1;
+    }
+    chomp $how;
+    return 0 if $how eq 'ok';
+    print "EV-FAILED $how\n";
+    return 1;
+}
+
+# A line in the node's journal.
+sub note {
+    my ($text) = @_;
+    eval {
+        require Sys::Syslog;
+        Sys::Syslog::openlog('easyvisor-agent', 'pid', 'daemon');
+        Sys::Syslog::syslog('info', '%s', $text);
+        Sys::Syslog::closelog();
+    };
+}
+
+# ---- Community scripts -----------------------------------------------------------
+# Install a container with a script from github.com/community-scripts, or update
+# one made that way, as a Proxmox task and without questions.
+# Easyvisor names a script, a commit of the scripts and one of their shared code,
+# and settings. It can't send a command: the address is built here, and settings
+# are passed as environment variables, never through a shell.
+#
+# These functions don't use the connection to Easyvisor.
+
+# Settings that would make a script do something else than asked here.
+my %KEEP_OUT = map { $_ => 1 } qw(var_ctid var_count var_testurl var_external_installer var_install);
+
+# Check a request, and return only what the task needs.
+sub script_job {
+    my ($p) = @_;
+    my %j = map { $_ => $p->{$_} // '' } qw(what slug commit core vmid stats icon);
+    die "That isn't something a script can do here.\n" if $j{what} !~ /\A(?:install|update)\z/;
+    die "That isn't a script's name.\n" if $j{slug} !~ /\A[a-z0-9][a-z0-9_-]{0,60}\z/;
+    die "That isn't an icon's name.\n" if $j{icon} !~ /\A(?:[a-z0-9][a-z0-9._-]{0,80})?\z/;
+    die "That isn't a commit.\n" if grep { $j{$_} !~ /\A[0-9a-f]{40}\z/ } qw(commit core);
+    die "That isn't a choice for statistics.\n" if $j{stats} !~ /\A(?:yes|no|)\z/;
+    check_vmid($j{vmid});
+    my $vars = $p->{vars} // {};
+    die "Those aren't settings.\n" if ref $vars ne 'HASH';
+    for my $k (sort keys %$vars) {
+        my $v = $vars->{$k};
+        die "That isn't a setting: $k\n" if $k !~ /\Avar_[a-z0-9_]{1,60}\z/ || $KEEP_OUT{$k};
+        die "The value of $k can't be used.\n" if !defined $v || ref $v || length $v > 2000 || $v =~ /[\x00-\x1f\x7f]/;
+        $j{vars}{$k} = "$v";
+    }
+    $j{force} = $p->{force} ? 1 : 0;
+    return \%j;
+}
+
+sub script {
+    my ($p) = @_;
+    my $j = script_job($p);
+    need_root('Running a community script');
+    if ($j->{what} eq 'install') {
+        die "ID $j->{vmid} is already in use.\n" if id_used($j->{vmid});
+    } else {
+        my $lock = lock_of($j->{vmid});
+        die "Container $j->{vmid} isn't on this node.\n" if !defined $lock;
+        die "Container $j->{vmid} is locked ($lock).\n" if $lock ne '';
+        my ($code, $out) = run_child($PCT, 'status', $j->{vmid});
+        die "Container $j->{vmid} isn't running. Start it first.\n" if $out !~ /running/;
+    }
+    # In the environment, not on the command line: settings can hold passwords.
+    my $upid = start_task('the script', { EASYVISOR_JOB => $json->encode($j) }, 'script', $j->{vmid});
+    note("$j->{what} of container $j->{vmid} with community script $j->{slug} at $j->{commit}");
+    return { upid => $upid };
+}
+
+# Whether an ID belongs to a guest anywhere in the cluster.
+sub id_used {
+    my ($vmid) = @_;
+    return 1 if defined lock_of($vmid);
+    open(my $fh, '<', $VMLIST) or die "Can't read the list of guests: $!\n";
+    local $/;
+    my $l = eval { $json->decode(<$fh>) } or die "Can't read the list of guests.\n";
+    return exists $l->{ids}{$vmid};
+}
+
+# The task itself.
+sub script_task {
+    my ($vmid, $tell) = @_;
+    my $text = delete $ENV{EASYVISOR_JOB} // return 2;
+    my $j = eval { script_job($json->decode($text)) } or return 2;
+    open(my $to, '>&=', $tell) or return 3;
+    $to->autoflush(1);
+    return as_task($j->{what} eq 'install' ? 'csinstall' : 'csupdate', $vmid, $to, sub { script_run($j) }) ? 0 : 3;
+}
+
+sub script_run {
+    my ($j) = @_;
+    local $| = 1;
+    my ($what, $vmid) = @$j{qw(what vmid)};
+    print $what eq 'install' ? "Installing container $vmid" : "Updating container $vmid", " with community script $j->{slug} for Easyvisor\n";
+    print "Scripts at commit $j->{commit}, shared code at $j->{core}\n";
+    my $url = "$SCRIPTS/ProxmoxVE/$j->{commit}/ct/$j->{slug}.sh";
+    my $script = fetch($url);
+    die "$url isn't a script.\n" if $script !~ /\A#!/;
+    # Without this the script would load the newest shared code, whatever commit was asked for.
+    die "This version of the script can't be tied to one version of the shared code. Choose a later one.\n" if $script !~ /COMMUNITY_SCRIPTS_CORE_URL/;
+
+    my %env = (
+        PATH => '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', HOME => '/root', USER => 'root', LANG => 'C.UTF-8', TERM => 'dumb',
+        COMMUNITY_SCRIPTS_URL => "$SCRIPTS/ProxmoxVE/$j->{commit}", COMMUNITY_SCRIPTS_CORE_URL => "$SCRIPTS/core/$j->{core}",
+        PHS_SILENT => 1, %{ $j->{vars} // {} },
+    );
+    my ($code, $errors, $said);
+    if ($what eq 'install') {
+        set_stats($j->{stats}) if $j->{stats} ne '';
+        $env{$_} = $ENV{$_} for grep { defined $ENV{$_} } qw(http_proxy https_proxy no_proxy);
+        my $clean = start_cleanup($vmid, $j->{vars}{var_container_storage});
+        # A task that is stopped ends in a die here too.
+        eval {
+            local $APART = $clean;
+            ($code, $errors, $said) = run_quiet({ %env, mode => 'generated', var_ctid => $vmid }, 'bash', '-c', $script);
+            1;
+        } or die "The installation was stopped. What it made of container $vmid is being removed.\n";
+        die "The script failed (exit code $code)." . $clean->{remove}->() . "$said\n" if $code;
+        $clean->{keep}->();
+        die "The script ended without making container $vmid. Its reason is above.\n" if !defined lock_of($vmid);
+    } else {
+        my @in = ($PCT, 'exec', $vmid, '--');
+        if ($j->{force}) {
+            $env{$_} = 'yes' for qw(var_ignore_disable var_ignore_os_mismatch var_force_breaking_update);
+            # The scripts' own mark for an update that didn't finish, which makes them do it again.
+            my %apps = map { (my $n = lc) =~ tr/ //d; $n => 1 } $script =~ /check_for_\w+_(?:release|tag) "([A-Za-z0-9 ._-]+)"/g;
+            run_quiet({}, @in, 'sh', '-c', 'for a do [ -f "/root/.$a" ] && cp "/root/.$a" "/root/.$a.pending"; done; true', 'sh', sort keys %apps) if %apps;
+        }
+        ($code, $errors, $said) = run_quiet({}, @in, 'env', (map { "$_=$env{$_}" } sort keys %env), 'bash', '-c', $script);
+        die "The update failed (exit code $code).$said\n" if $code;
+    }
+    keep_icon($j->{icon}) if $j->{icon} ne '';
+    # The scripts write the commit into the container's own "update" command, which would then never see a newer one.
+    my ($left) = run_quiet({}, $PCT, 'exec', $vmid, '--', 'sed', '-i', '-e', "s#/ProxmoxVE/$j->{commit}#/ProxmoxVE/main#g", '-e', "s#/core/$j->{core}#/core/main#g", '/usr/bin/update');
+    warn_task("Couldn't set the container's own \"update\" command back to the newest version.") if $left;
+    warn_task('The script ended normally but reported a problem. See above.') if $errors;
+}
+
+# ---- Cleaning up after an installation that failed or was stopped ----------------
+# The scripts ask before they remove an unfinished container, and keep it when nobody can
+# answer, as in a task. Proxmox kills a stopped task after 5 seconds, which would cut a
+# removal short. So each installation gets a second process of this program, "cleanup",
+# started before the script. It has a session of its own, and so has the script, so that
+# only cleanup ends it, with the time Proxmox needs to undo a container it is making.
+#
+# The task tells it by a pipe: "p PID" which process the script is, "r" to remove the
+# container, "k" to keep it. The end of the pipe without either means that the task was
+# stopped or killed.
+
+# How long to wait before trying again to remove a container, in seconds.
+our @AGAIN = (10, 30, 60, 120);
+# How long a stopped script may take to end, and Proxmox to undo a container it is making.
+our ($END_WAIT, $UNDO_WAIT) = (5, 300);
+
+# Before an installation: start cleanup. Returns what the script's process needs (see
+# run_quiet), and what to call when the script has ended. Only for an ID that is free now.
+sub start_cleanup {
+    my ($vmid, $storage) = @_;
+    open(my $lock, '>>', "$LOCK_DIR/easyvisor-install-$vmid.lock") or die "Can't write to $LOCK_DIR: $!\n";
+    flock($lock, Fcntl::LOCK_EX() | Fcntl::LOCK_NB()) or die "The last installation with ID $vmid is still being cleaned up. Try again in a few minutes.\n";
+    die "ID $vmid is already in use.\n" if id_used($vmid);
+    my $about = { since => time, storage => $storage, disks => disks_of($storage, $vmid) };
+    # asked: what the task says. running: open as long as something the script started runs.
+    # output: the script's, read on when the task is gone, or its last steps would fail. told: how it went.
+    pipe(my $asked, my $ask) && pipe(my $running, my $held) && pipe(my $output, my $write) && pipe(my $told, my $tell)
+        or die "Can't start the installation: $!\n";
+    my %fds = (asked => $asked, running => $running, output => $output, tell => $tell, lock => $lock);
+    my $pid = fork() // die "Can't start the installation: $!\n";
+    if (!$pid) {
+        POSIX::setsid();
+        $SIG{$_} = 'IGNORE' for qw(HUP TERM INT QUIT);
+        my %mine = map { fileno($_) => 1 } values %fds;
+        # A fresh program, so nothing of the task's stays open: Proxmox waits for its pipes to close.
+        POSIX::close($_) for grep { $_ > 2 && !$mine{$_} } map { m{/(\d+)\z} ? $1 : () } glob('/proc/self/fd/*');
+        fcntl($_, F_SETFD, 0) for values %fds;
+        $about->{$_} = fileno($fds{$_}) for keys %fds;
+        $ENV{EASYVISOR_JOB} = $json->encode($about);
+        my $null = POSIX::open('/dev/null', POSIX::O_RDWR());
+        POSIX::dup2($null, $_) for 0 .. 2;
+        { no warnings 'exec'; exec($^X, $SELF, 'cleanup', $vmid); }
+        POSIX::_exit(127);
+    }
+    close $_ for $asked, $running, $tell, $lock;
+    my $answer = sub { local $SIG{PIPE} = 'IGNORE'; close $held; syswrite($ask, "$_[0]\n"); close $ask; };
+    return {
+        ask => $ask, held => $held, output => $output, write => $write,
+        keep => sub { $answer->('k'); waitpid($pid, 0); },
+        remove => sub {
+            print "Removing container $vmid, which isn't finished\n" if defined lock_of($vmid);
+            $answer->('r');
+            my $said = do { local $/; <$told> };
+            waitpid($pid, 0);
+            my $end = eval { $json->decode($said) } // [" Whether its container $vmid was removed isn't known."];
+            my ($text, $out) = @$end;
+            print $out if defined $out;
+            return $text;
+        },
+    };
+}
+
+# The program "cleanup".
+sub cleanup {
+    my ($vmid) = @_;
+    check_vmid($vmid // '');
+    my $about = $json->decode(delete $ENV{EASYVISOR_JOB} // '');
+    my %fh;
+    for my $k (qw(asked running output tell lock)) {
+        open($fh{$k}, $k eq 'tell' ? '>&=' : $k eq 'lock' ? '>>&=' : '<&=', $about->{$k}) or die "No $k: $!\n";
+        fcntl($fh{$k}, F_SETFD, Fcntl::FD_CLOEXEC());
+    }
+    my ($group, $word) = (0, '');
+    while (defined(my $l = readline $fh{asked})) {
+        if ($l =~ /\Ap ([1-9]\d+)\n/) { $group = $1; }
+        elsif ($l =~ /\A([kr])\n/) { $word = $1; last; }
+    }
+    return 0 if $word eq 'k';
+    my $quiet = 0;    # nothing of the script is left
+    my $wait = sub {
+        my ($seconds, $enough) = @_;
+        my $until = time + $seconds;
+        while (!$quiet && time < $until && !($enough && $enough->())) { $quiet = closes($fh{running}, $fh{output}, 1); }
+    };
+    if ($word eq '' && $group) {
+        kill 'TERM', -$group;
+        $wait->($END_WAIT);
+        # Killing Proxmox while it makes a container leaves half of one, and a lock on the storage.
+        $wait->($UNDO_WAIT, sub { (lock_of($vmid) // '') ne 'create' });
+        kill 'KILL', -$group if !$quiet;
+    }
+    # What is left has a session of its own: Proxmox still making the container, or a command
+    # inside it, which ends with the container. Wait for the first, not for the second.
+    $wait->($UNDO_WAIT, sub { (lock_of($vmid) // 'none') eq '' });
+    my ($text, $out) = remove_unfinished($vmid, $about, $quiet, time);
+    if ($word eq 'r') { print { $fh{tell} } $json->encode([$text, $out // '']); close $fh{tell}; }
+    else {
+        $text = " Nothing of it was left." if $text eq '';
+        eval {
+            require Sys::Syslog;
+            Sys::Syslog::openlog('easyvisor-agent', '', 'daemon');
+            Sys::Syslog::syslog('info', '%s', "The installation of container $vmid was stopped.$text " . ($out // ''));
+        };
+    }
+    return 0;
+}
+
+# Wait until nobody has the other end of a pipe open any more, and read another one empty
+# meanwhile. False if somebody still has after these seconds.
+sub closes {
+    my ($fh, $output, $seconds) = @_;
+    my $until = time + $seconds;
+    while ((my $left = $until - time) > 0) {
+        vec(my $bits = '', fileno($fh), 1) = 1;
+        vec($bits, fileno($output), 1) = 1 if defined fileno($output);
+        next if select($bits, undef, undef, $left) <= 0;
+        if (defined fileno($output) && vec($bits, fileno($output), 1)) {
+            my $n = sysread($output, my $text, 65536);
+            close $output if defined $n && !$n;
+        }
+        next if !vec($bits, fileno($fh), 1);
+        my $n = sysread($fh, my $byte, 1);
+        return 1 if defined $n && !$n;
+    }
+    return 0;
+}
+
+# The disks of an ID on a storage, or undef if that can't be read.
+sub disks_of {
+    my ($storage, $vmid) = @_;
+    return undef if ($storage // '') !~ /\A[A-Za-z][A-Za-z0-9_.-]*\z/;
+    my ($code, $out) = run_child($PVESM, 'list', $storage, '--vmid', $vmid);
+    return $code ? undef : [$out =~ /^(\Q$storage\E:\S+)/mg];
+}
+
+# Remove what an installation made. Returns what to say about it, and the commands' words if
+# something is still there. $quiet: nothing that could still be making it is left.
+sub remove_unfinished {
+    my ($vmid, $about, $quiet, $until) = @_;
+    my ($seen, $out, @left) = (0, '');
+    for my $wait (0, @AGAIN) {    # a storage can be busy for a while
+        sleep $wait;
+        @left = ();
+        if (defined(my $lock = lock_of($vmid))) {
+            $seen = 1;
+            return " Container $vmid isn't one of a community script, so it was kept." if !made_here($vmid, $about->{since}, $until);
+            # Proxmox was killed while making it. Without $quiet it may still be at it.
+            my $half = $lock eq 'create';
+            if ($half && !$quiet) { $out = "Proxmox is still making it.\n"; next; }
+            run_child($PCT, 'unlock', $vmid) if $half;
+            run_child($PCT, 'stop', $vmid);
+            (undef, $out) = run_child($PCT, 'destroy', $vmid);
+            next if defined lock_of($vmid);
+        }
+        clear_lxc($vmid);    # also when Proxmox undid the container itself
+        # A half-made container doesn't name its disk yet. Only disks that weren't there before.
+        my $now = $about->{disks} && disks_of($about->{storage}, $vmid) or last;
+        my %before = map { $_ => 1 } @{ $about->{disks} };
+        @left = grep { !$before{$_} } @$now or last;
+        $seen = 1;
+        $out = join '', map { (run_child($PVESM, 'free', $_))[1] } @left;
+        my %still = map { $_ => 1 } @{ disks_of($about->{storage}, $vmid) // [] };
+        @left = grep { $still{$_} } @left or last;
+    }
+    return '' if !$seen;
+    return (" Its unfinished container $vmid couldn't be removed. The log says why.", $out) if defined lock_of($vmid);
+    return (" Its unfinished container $vmid was removed, but not its disk (@left). The log says why.", $out) if @left;
+    return " Its unfinished container $vmid was removed.";
+}
+
+# Proxmox leaves small files and empty folders of a container here. Nothing else is deleted:
+# rmdir refuses a folder with something in it.
+sub clear_lxc {
+    my ($vmid) = @_;
+    check_vmid($vmid);
+    my $folder = "$LXC_DIR/$vmid";
+    return if defined lock_of($vmid) || -l $folder || !-d $folder;
+    unlink "$folder/config", "$folder/rules.seccomp";
+    rmdir "$folder/$_" for qw(rootfs passthrough);
+    rmdir $folder;
+}
+
+# Whether an installation made this container: made between its start and its end, and with the
+# scripts' tag unless Proxmox didn't get as far as writing it.
+sub made_here {
+    my ($vmid, $since, $until) = @_;
+    open(my $fh, '<', "$CT_DIR/$vmid.conf") or return 0;
+    my %c;
+    while (my $l = <$fh>) { last if $l =~ /^\[/; $c{$1} = $2 if $l =~ /^(\w+):\s*(.*?)\s*$/; }
+    # In seconds, or in milliseconds while Proxmox is still making it.
+    my ($unit, $made) = ($c{meta} // '') =~ /\b([cr])time=(\d+)/;
+    $made = int($made / 1000) if ($unit // '') eq 'r';
+    return 0 if defined $made && ($made < $since - 2 || $made > $until + 2);
+    return 1 if grep { $_ eq 'community-script' } split /[;,\s]+/, $c{tags} // '';
+    return defined $made && ($c{lock} // '') eq 'create';
+}
+
+# A line in the task's log that also makes its result a warning.
+sub warn_task {
+    my ($text) = @_;
+    eval { require PVE::RESTEnvironment; PVE::RESTEnvironment::log_warn($text); 1 } or print "WARN: $text\n";
+}
+
+sub fetch {
+    my ($url, @more) = @_;
+    open(my $fh, '-|', 'curl', '-fsSL', '--retry', '3', '--connect-timeout', '10', '--max-time', '60', @more, $url) or die "Can't run curl: $!\n";
+    local $/;
+    my $text = <$fh> // '';
+    close $fh or die "Couldn't download $url\n";
+    return $text;
+}
+
+# Keep the app's icon for the whole cluster, so that its guest's page has one when the site
+# it comes from is gone. The app works without it, so a failure is only a line in the log.
+sub keep_icon {
+    my ($icon) = @_;
+    our $NODE;
+    my ($type, $name) = $icon =~ /\.png\z/ ? ('png', $icon) : ('webp', "$icon.webp");
+    eval {
+        my $data = fetch("$ICONS/$type/$name", '--retry', 1, '--max-time', 20, '--max-filesize', 200_000);
+        die "That isn't a picture.\n" if length $data > 200_000 || $data !~ ($type eq 'png' ? qr/\A\x89PNG\r\n/ : qr/\ARIFF....WEBP/s);
+        my $dir = roll_dir() . '/icons';
+        mkdir $_ for roll_dir(), $dir;
+        my $tmp = "$dir/$name.tmp.$NODE";
+        open(my $fh, '>:raw', $tmp) or die "$!\n";
+        my $ok = print $fh $data;
+        if (!close($fh) || !$ok || !rename($tmp, "$dir/$name")) { my $why = $!; unlink $tmp; die "$why\n"; }
+        1;
+    } or print "Didn't keep a copy of the app's icon: $@";
+}
+
+# Whether the scripts may send statistics to their makers; they would ask otherwise.
+sub set_stats {
+    my ($yes) = @_;
+    mkdir $SCRIPT_DIR;
+    my $file = "$SCRIPT_DIR/diagnostics";
+    my $text = '';
+    if (open(my $in, '<', $file)) { local $/; $text = <$in> // ''; }
+    $text = "DIAGNOSTICS=$yes\n$text" if $text !~ s/^DIAGNOSTICS=.*/DIAGNOSTICS=$yes/m;
+    open(my $out, '>', $file) or die "Can't write $file: $!\n";
+    print $out $text;
+    close $out;
+}
+
+# A line of a script without the symbols in front.
+sub plain { return $_[0] =~ s/\A[^\x21-\x7e]+//r; }
+
+# The errors that the scripts end with whatever went wrong: the first names a line, the second not even that.
+our $WHERE = qr/\bin line \S+: exit code \d+/;
+our $ENDED = qr/\AInstallation failed in container \d+/;
+
+# What the scripts ask when an installation failed. Nobody can answer here, and
+# remove_unfinished() decides about the container.
+our $ASKING = qr{Remove broken container|Could not read your response|Remove it manually|What would you like to do\?|Select option \[|/dev/tty: No such device};
+
+# Run a command with only these environment variables (none given: ours), and pass its output on
+# without colours and redrawn lines. Returns its exit code, and how many errors the script showed.
+# With $APART, from start_cleanup(), the command gets a session of its own and the pipes made there.
+sub run_quiet {
+    my ($env, @cmd) = @_;
+    # Not open '-|': that would wait for the command when a stopped task leaves here with a die.
+    my ($out, $in);
+    if ($APART) { ($out, $in) = @$APART{qw(output write)}; }
+    else { pipe($out, $in) or die "Can't start $cmd[0]: $!\n"; }
+    my $pid = fork() // die "Can't start $cmd[0]: $!\n";
+    if (!$pid) {
+        $SIG{$_} = 'DEFAULT' for qw(TERM INT QUIT);
+        open(STDOUT, '>&', $in);
+        open(STDERR, '>&', $in);
+        if ($APART) {
+            POSIX::setsid();
+            syswrite($APART->{ask}, "p $$\n");
+            fcntl($APART->{held}, F_SETFD, 0);
+        }
+        open(STDIN, '<', '/dev/null');
+        chdir '/';
+        if (%$env) { %ENV = (); while (my ($k, $v) = each %$env) { utf8::encode($v) if utf8::is_utf8($v); $ENV{$k} = $v; } }
+        else { utf8::is_utf8($_) && utf8::encode($_) for @cmd; }
+        { no warnings 'exec'; exec { $cmd[0] } @cmd; }
+        print "Can't run $cmd[0]: $!\n";
+        POSIX::_exit(127);
+    }
+    close $in;
+    my ($errors, $last, $said) = (0, '', '');
+    my (@crosses, @hints, $menu, $fetch);
+    while (my $l = <$out>) {
+        $l =~ s/\e\[[0-9;?]*[A-Za-z]|\e[()][A-Z0-9]//g;
+        $l =~ s/\s+\z//;
+        $l =~ s/.*\r//s;
+        next if $l eq '' || $l eq $last;
+        $menu ||= $l =~ /What would you like to do\?/;
+        next if $l =~ $ASKING || $menu && $l =~ /\A\s*[\d-]\)\s/;
+        $last = $l;
+        if ($l =~ /\A\s*\xe2\x9c\x94/) { @crosses = @hints = (); undef $fetch; }    # a check mark: that step went well
+        elsif ($l =~ /\A\s*\xe2\x9c\x96/) { $errors++; push @crosses, plain($l); }    # a cross: an error
+        elsif ($l =~ /\A\s*\xf0\x9f\x92\xa1/ && !grep { /$WHERE/ } @crosses) { push @hints, plain($l); }    # a light bulb: a warning
+        $fetch //= $l if $l =~ /\Acurl: \(\d+\)/;
+        print "$l\n";
+    }
+    waitpid($pid, 0);
+    my $code = $? >> 8 || ($? ? 128 : 0);
+    # Their last error is often only a line number and a code. What went wrong is in the one before, and in the warnings.
+    if (@crosses && $crosses[-1] =~ /$WHERE|$ENDED/) {
+        my @real = grep { !/$WHERE|$ENDED/ } @crosses;
+        my $cross = @real ? $real[-1] : $crosses[0];
+        $said = join '. ', ($cross =~ $ENDED && @hints ? () : $cross), @hints > 2 ? @hints[-2, -1] : @hints;
+    }
+    # Without the shared code, which couldn't be downloaded, every function of it is missing.
+    elsif (!@crosses && $fetch && $last =~ /: command not found\z/) { $said = $fetch; }
+    else { $said = @crosses ? $crosses[-1] : plain($last); }
+    $said =~ s/\A(.{300}).*/$1.../s;
+    $said =~ s/[\xc0-\xff][\x80-\xbf]*\.\.\.\z/.../;       # not half a letter
+    return ($code, $errors, $said eq '' ? '' : " The script said: $said");
+}
+
+# ---- Shells that outlive their window -------------------------------------------
+# "shell ID" starts a holder: a process of its own with the real shell on a
+# terminal it owns, listening on a socket that only this Linux user can open.
+# The console window then only passes text to and from it, so the shell goes on
+# when the window closes. The holder ends the shell once it has been closed for
+# the time chosen, and, if so chosen, not before the running task is done.
+#
+# Between window and holder: one letter, a 4-byte length, and that much data.
+#   to the holder:  d typing · w "cols rows" · s "seconds wait" · i ask · k end it
+#   to the window:  d output · i JSON
+# Easyvisor's own requests come in the middle of typing, as 0x1e "EV:" base64
+# JSON and a newline: { shell: { secs, wait } } or { shell: { end: true } }.
+
+my $KEEP = 200 * 1024;    # output shown again when coming back
+my ($TIOCSCTTY, $TIOCGWINSZ, $TIOCSWINSZ, $TIOCGPTN, $TIOCSPTLCK) = (0x540E, 0x5413, 0x5414, 0x80045430, 0x40045431);
+
+sub shell_dir {
+    my $base = $SHELL_DIR // ($> == 0 ? '/run/easyvisor' : ($ENV{XDG_RUNTIME_DIR} // die "No folder for kept shells: XDG_RUNTIME_DIR isn't set.\n") . '/easyvisor');
+    mkdir $base, 0700;
+    my @st = lstat($base);
+    die "$base isn't a folder that only this user can open.\n" if !@st || !-d _ || $st[4] != $> || $st[2] & 077;
+    return $base;
+}
+
+sub shell_id { my ($id) = @_; die "That isn't a shell's ID.\n" if ($id // '') !~ /\A[a-z0-9]{4,24}\z/; return $id; }
+sub settings {
+    my ($secs, $wait) = @_;
+    die "That isn't a time.\n" if ($secs // '') !~ /\A[0-9]{1,5}\z/ || $secs > 86400;
+    return ($secs + 0, $wait ? 1 : 0);
+}
+
+sub frame { my ($t, $d) = @_; return $t . pack('N', length $d) . $d; }
+# Take whole frames off the front of a buffer.
+sub frames {
+    my ($buf) = @_;
+    my @out;
+    while (length $$buf >= 5) {
+        my $n = unpack('N', substr($$buf, 1, 4));
+        last if length $$buf < 5 + $n;
+        push @out, [substr($$buf, 0, 1), substr($$buf, 5, $n)];
+        substr($$buf, 0, 5 + $n) = '';
+    }
+    return @out;
+}
+
+sub put_all {
+    my ($fh, $data) = @_;
+    while (length $data) {
+        my $n = syswrite($fh, $data);
+        next if !defined $n && $! == EINTR;
+        if (!defined $n && $! == EAGAIN) { my $b = ''; vec($b, fileno($fh), 1) = 1; select(undef, $b, undef, 1); next; }
+        return 0 if !defined $n;
+        substr($data, 0, $n) = '';
+    }
+    return 1;
+}
+
+sub nonblock { my ($fh) = @_; fcntl($fh, F_SETFL, fcntl($fh, F_GETFL, 0) | O_NONBLOCK); }
+
+# The processes started from a shell that still run, in front or in the background.
+sub tasks_of {
+    my ($shell) = @_;
+    my @names;
+    for my $f (glob '/proc/[0-9]*/stat') {
+        open(my $fh, '<', $f) or next;
+        my ($pid, $name, $state, $session) = (<$fh> // '') =~ /\A(\d+) \((.*)\) (\S) \S+ \S+ (\d+)/s or next;
+        push @names, $name if $session == $shell && $pid != $shell && $state ne 'Z';
+    }
+    return @names;
+}
+
+# Questions a program asked the terminal. Shown again, they'd be answered again, into the shell.
+sub quiet_history {
+    my ($h) = @_;
+    $h =~ s/\e\[[>=?]?[0-9;]*c|\e\[\??[0-9;]*n|\e\[>[0-9;]*q|\e\[\??[0-9;]*\$p|\e\[\?u|\e\][0-9;]*;\?(?:\a|\e\\)|\eP[+\$]q[^\e]*\e\\//g;
+    return $h;
+}
+
+# Start the holder for a new shell. Its socket is ready when this returns.
+sub start_holder {
+    my ($path, $secs, $wait) = @_;
+    unlink $path;
+    my $old = umask 0177;
+    my $listen = IO::Socket::UNIX->new(Local => $path, Listen => 5);
+    umask $old;
+    die "Can't keep a shell: $!\n" if !$listen;
+    my $pid = fork() // die "Can't keep a shell: $!\n";
+    if ($pid) { close $listen; waitpid($pid, 0); return; }
+    POSIX::setsid();
+    POSIX::_exit(0) if fork();
+    $SIG{$_} = 'IGNORE' for qw(HUP INT PIPE);
+    open(STDIN, '<', '/dev/null'); open(STDOUT, '>', '/dev/null'); open(STDERR, '>', '/dev/null');
+    eval { hold($path, $listen, $secs, $wait) };
+    note("a kept shell stopped: $@") if $@;
+    unlink $path;
+    POSIX::_exit(0);
+}
+
+sub hold {
+    my ($path, $listen, $secs, $wait) = @_;
+    sysopen(my $pty, '/dev/ptmx', O_RDWR | O_NOCTTY) or die "no terminal: $!\n";
+    my $n = pack('i', 0);
+    ioctl($pty, $TIOCSPTLCK, $n) or die "terminal: $!\n";
+    ioctl($pty, $TIOCGPTN, $n) or die "terminal: $!\n";
+    my $tty = '/dev/pts/' . unpack('i', $n);
+
+    my @pw = getpwuid($>);
+    my $shell = -x ($pw[8] || '') ? $pw[8] : '/bin/sh';
+    my $sh = fork() // die "can't start a shell: $!\n";
+    if (!$sh) {
+        close $listen;
+        POSIX::setsid();
+        sysopen(my $t, $tty, O_RDWR) or POSIX::_exit(1);
+        ioctl($t, $TIOCSCTTY, 0);
+        close $pty;
+        open(STDIN, '<&', $t); open(STDOUT, '>&', $t); open(STDERR, '>&', $t);
+        close $t;
+        $SIG{$_} = 'DEFAULT' for qw(HUP INT TERM PIPE);
+        chdir($pw[7] || '/');
+        system('stty', 'sane');
+        ($ENV{EASYVISOR_SHELL}) = $path =~ m{([^/]+)\.sock\z};
+        { no warnings 'exec'; exec { $shell } '-' . ($shell =~ m{([^/]+)\z})[0]; }
+        POSIX::_exit(127);
+    }
+    nonblock($pty);
+    nonblock($listen);
+
+    my ($started, $closed, $history, $typing, $ending) = (time, time + 30, '', '', 0);    # 30 s for the first window to open
+    my $looked = 0;      # when tasks were last looked for: it reads all of /proc, and this loop runs for every bit of output
+    my (%c, $window);    # connections by file number; the one that shows the shell
+    local $SIG{TERM} = sub { $ending ||= time; kill 'HUP', -$sh; };
+    my $drop = sub {
+        my ($k) = @_;
+        my $was = delete $c{$k} or return;
+        close $was->{fh};
+        if (defined $window && $window == $k) { undef $window; $closed = time; }
+    };
+    my $end = sub { return if $ending; $ending = time; kill 'HUP', -$sh; kill 'CONT', -$sh; };
+
+    while (1) {
+        my ($rd, $wr) = ('', '');
+        vec($rd, fileno($listen), 1) = 1;
+        my $slow = defined $window && length $c{$window}{out} > $KEEP;    # let the window catch up
+        vec($rd, fileno($pty), 1) = 1 if !$slow;
+        vec($wr, fileno($pty), 1) = 1 if length $typing;
+        for my $k (keys %c) { vec($rd, $k, 1) = 1; vec($wr, $k, 1) = 1 if length $c{$k}{out}; }
+        select($rd, $wr, undef, 1);
+
+        if (vec($wr, fileno($pty), 1)) {
+            my $w = syswrite($pty, $typing);
+            substr($typing, 0, $w) = '' if $w;
+        }
+        if (vec($rd, fileno($pty), 1)) {
+            my $got = sysread($pty, my $buf, 65536);
+            if ($got) {
+                $history .= $buf;
+                $history = substr($history, -$KEEP) if length $history > 2 * $KEEP;
+                $c{$window}{out} .= frame('d', $buf) if defined $window;
+            } elsif (defined $got || ($! != EAGAIN && $! != EINTR)) {
+                last;    # nothing has the terminal open any more
+            }
+        }
+        if (vec($rd, fileno($listen), 1) && (my $new = $listen->accept)) {
+            nonblock($new);
+            $c{fileno $new} = { fh => $new, in => '', out => '' };
+        }
+        for my $k (keys %c) {
+            my $x = $c{$k} or next;
+            if (vec($wr, $k, 1)) {
+                my $w = syswrite($x->{fh}, $x->{out});
+                if (defined $w) { substr($x->{out}, 0, $w) = ''; } elsif ($! != EAGAIN && $! != EINTR) { $drop->($k); next; }
+            }
+            next if !vec($rd, $k, 1);
+            my $got = sysread($x->{fh}, $x->{in}, 65536, length $x->{in});
+            if (!$got) { $drop->($k) if defined $got || ($! != EAGAIN && $! != EINTR); next; }
+            for my $f (frames(\$x->{in})) {
+                my ($t, $d) = @$f;
+                if ($t eq 'd') { $typing .= $d; }
+                elsif ($t eq 'w' && $d =~ /\A(\d{1,4}) (\d{1,4})\z/) {
+                    my ($cols, $rows) = ($1, $2);
+                    if (!defined $window || $window != $k) {    # a window opens: it takes over from an older one
+                        $drop->($window) if defined $window;
+                        ($window, $closed) = ($k, undef);
+                        $x->{out} .= frame('d', "\e[H\e[2J\e[3J" . quiet_history(substr($history, -$KEEP))) if length $history;
+                        # A size change makes full-screen programs draw themselves again.
+                        ioctl($pty, $TIOCSWINSZ, pack('S4', $rows > 1 ? $rows - 1 : 2, $cols, 0, 0)) if length $history;
+                    }
+                    ioctl($pty, $TIOCSWINSZ, pack('S4', $rows, $cols, 0, 0));
+                }
+                elsif ($t eq 's' && $d =~ /\A(\d{1,5}) ([01])\z/) { ($secs, $wait) = ($1, $2); }
+                elsif ($t eq 'k') { $end->(); }
+                elsif ($t eq 'i') {
+                    my @t = tasks_of($sh);
+                    $x->{out} .= frame('i', $json->encode({ started => $started, closed => $closed, now => time, secs => $secs + 0, wait => $wait + 0, tasks => \@t }));
+                }
+            }
+        }
+        last if waitpid($sh, POSIX::WNOHANG()) == $sh;
+        if ($ending) { kill 'KILL', -$sh if time - $ending > 5; next; }
+        if (defined $closed && time - $closed >= $secs && time != $looked) {
+            $looked = time;
+            $end->() if !($wait && tasks_of($sh));
+        }
+    }
+
+    # The shell ended: hand over what it still said, then let go.
+    while (sysread($pty, my $buf, 65536)) { $c{$window}{out} .= frame('d', $buf) if defined $window; }
+    put_all($c{$window}{fh}, $c{$window}{out}) if defined $window;
+}
+
+sub shell_socket { my ($id) = @_; return IO::Socket::UNIX->new(Peer => shell_dir() . '/' . shell_id($id) . '.sock'); }
+
+# This terminal becomes the window of a kept shell.
+sub shell {
+    my ($id, $secs, $wait) = @_;
+    shell_id($id);
+    die "This is that shell already.\n" if ($ENV{EASYVISOR_SHELL} // '') eq $id;
+    my $set = defined $secs;
+    ($secs, $wait) = settings($secs // 3600, $wait // 1);
+    my $s = shell_socket($id);
+    if (!$s) {
+        start_holder(shell_dir() . "/$id.sock", $secs, $wait);
+        $s = shell_socket($id) or die "Can't reach the kept shell: $!\n";
+    } elsif ($set) {
+        put_all($s, frame('s', "$secs $wait"));
+    }
+    local $SIG{PIPE} = 'IGNORE';
+    my ($resized, $stop) = (1, 0);
+    local $SIG{WINCH} = sub { $resized = 1 };
+    local $SIG{HUP} = local $SIG{TERM} = sub { $stop = 1 };
+    system('stty', 'raw', '-echo');
+    put_all(\*STDOUT, "\e[H\e[2J\e[3J");
+    my ($in, $typed, $tail) = ('', '', '');
+    while (!$stop) {
+        if ($resized) {
+            $resized = 0;
+            my $ws = pack('S4', 0, 0, 0, 0);
+            ioctl(STDIN, $TIOCGWINSZ, $ws);
+            my ($rows, $cols) = unpack('S4', $ws);
+            last if !put_all($s, frame('w', ($cols || 80) . ' ' . ($rows || 24)));
+        }
+        my $rd = '';
+        vec($rd, fileno(STDIN), 1) = 1;
+        vec($rd, fileno($s), 1) = 1;
+        next if select($rd, undef, undef, 5) <= 0;
+        if (vec($rd, fileno($s), 1)) {
+            my $n = sysread($s, $in, 65536, length $in);
+            next if !defined $n && $! == EINTR;
+            if (!$n) {
+                # "logout" is how Easyvisor sees that a console is done.
+                put_all(\*STDOUT, "\r\nlogout\r\n") if $tail !~ /logout\s*\z/;
+                last;
+            }
+            for my $f (frames(\$in)) {
+                next if $f->[0] ne 'd';
+                $tail = substr($tail . $f->[1], -40);
+                put_all(\*STDOUT, $f->[1]) or $stop = 1;
+            }
+        }
+        if (vec($rd, fileno(STDIN), 1)) {
+            my $n = sysread(STDIN, $typed, 65536, length $typed);
+            next if !defined $n && $! == EINTR;
+            last if !$n;
+            last if !put_all($s, join('', window_input(\$typed)));
+        }
+    }
+    system('stty', 'sane');
+    return 0;
+}
+
+# Split what comes in from the window into typing and Easyvisor's requests, as frames.
+sub window_input {
+    my ($buf) = @_;
+    my @out;
+    while ($$buf =~ s/\A(.*?)\x1eEV:([^\n]{0,2000})\n//s) {
+        push @out, frame('d', $1) if length $1;
+        my $m = eval { $json->decode(decode_base64($2)) };
+        my $q = ref $m eq 'HASH' && ref $m->{shell} eq 'HASH' ? $m->{shell} : next;
+        if ($q->{end}) { push @out, frame('k', ''); next; }
+        my @s = eval { settings($q->{secs}, $q->{wait}) };
+        push @out, frame('s', "$s[0] $s[1]") if @s;
+    }
+    # Keep the start of a request that hasn't all arrived. A lone 0x1e is just Ctrl+^.
+    my $rest = $$buf =~ s/(\x1eE(?:V(?::[^\n]{0,2000})?)?)\z//s ? $1 : '';
+    push @out, frame('d', $$buf) if length $$buf;
+    $$buf = $rest;
+    return @out;
+}
+
+# Ask a kept shell's holder about it.
+sub shell_info {
+    my ($id) = @_;
+    my $s = shell_socket($id) or return undef;
+    put_all($s, frame('i', '')) or return undef;
+    my ($in, $until) = ('', time + 3);
+    while (time < $until) {
+        my $rd = '';
+        vec($rd, fileno($s), 1) = 1;
+        next if select($rd, undef, undef, 1) <= 0;
+        sysread($s, $in, 65536, length $in) or return undef;
+        for my $f (frames(\$in)) { return $json->decode($f->[1]) if $f->[0] eq 'i'; }
+    }
+    return undef;
+}
+
+# The kept shells of the user the agent runs as.
+sub shells {
+    my $dir = shell_dir();
+    my @out;
+    for my $path (sort glob "$dir/*.sock") {
+        my ($id) = $path =~ m{/([a-z0-9]{4,24})\.sock\z} or next;
+        my $i = shell_info($id);
+        if (!$i) { unlink $path if !shell_socket($id); next; }
+        push @out, { %$i, id => $id };
+    }
+    return \@out;
+}
+
+sub end_shell {
+    my ($p) = @_;
+    my $s = shell_socket($p->{shell}) or return { was => JSON::PP::false };
+    put_all($s, frame('k', ''));
+    # The holder closes the connection when the shell is gone.
+    my $until = time + 8;
+    while (time < $until) {
+        my $rd = '';
+        vec($rd, fileno($s), 1) = 1;
+        next if select($rd, undef, undef, 1) <= 0;
+        last if !sysread($s, my $buf, 4096);
+    }
+    return { was => JSON::PP::true };
+}
+
+# ---- Rolling upgrades ----------------------------------------------------------
+# Every node in a run has "easyvisor-agent roll" as a
+# systemd service for as long as the run lasts, and that service only ever works
+# on its own node. What they share is a folder in /etc/pve, which Proxmox copies
+# to every node:
+#
+#   plan.json        what to do, written once when the run starts
+#   ask.json         what the person asked for since: pause, go on, try again, skip, end
+#   node-NAME.json   where a node is; only that node's service writes it
+#   ready-NAME.json  this node's service runs and waits for a plan
+#
+# Nobody hands out turns: a node starts when the files say that everyone before
+# it is done. So nothing has to stay running anywhere else, a restart picks up
+# where the file says, and a node that doesn't come back holds up the rest.
+
+our $PVE = '/etc/pve';
+our $NODE = do { my $n = (POSIX::uname())[1]; $n =~ s/\..*//; $n };
+our $POLL = 5;
+our $ROLL_RUN = '/run';
+our $BOOT_ID = '/proc/sys/kernel/random/boot_id';
+our $BOOT_DIR = '/boot';
+our $KERNEL_DIR = '/etc/kernel';
+our $REBOOT_FLAG = '/run/reboot-required';
+our $OSD_DIR = '/var/lib/ceph/osd';
+our $MON_DIR = '/var/lib/ceph/mon';
+our $SYSTEM = '/';
+our $UNIT = '/etc/systemd/system/easyvisor-rolling.service';
+our $KERNEL = sub { (POSIX::uname())[2] };
+our %BIN = (pvesh => '/usr/bin/pvesh', ha => '/usr/sbin/ha-manager', apt => '/usr/bin/apt-get', dpkg => '/usr/bin/dpkg', ceph => '/usr/bin/ceph',
+    systemctl => '/usr/bin/systemctl', quorum => '/usr/sbin/corosync-quorumtool', timeout => '/usr/bin/timeout', df => '/usr/bin/df');
+# How long to wait for something before stopping the run, in seconds.
+our %WAIT = (busy => 2 * 3600, away => 3600, down => 1800, restart => 1800, health => 900, settle => 120, ceph => 3600, back => 900, plan => 600, files => 600);
+
+my @STEPS = qw(check away upgrade restart health back);
+my %OVER = map { $_ => 1 } qw(done skipped ended);
+# A task of one of these kinds is worth waiting for before guests move or the node restarts.
+my $BUSY = qr/\A(?:vzdump|qmrestore|vzrestore|qmclone|vzclone|qmmove|imgcopy|move_volume|qmigrate|vzmigrate|qmcreate|vzcreate)\z/;
+
+sub roll_dir { return "$PVE/easyvisor"; }
+# The cluster's file system is there. Without it, a missing file says nothing.
+sub pve_there { return -e "$PVE/.members"; }
+
+sub read_json {
+    my ($path) = @_;
+    open(my $fh, '<', $path) or return undef;
+    local $/;
+    my $text = <$fh> // return undef;
+    return eval { $json->decode($text) };
+}
+sub try_write_json {
+    my ($path, $data) = @_;
+    mkdir roll_dir();
+    my $tmp = "$path.tmp.$NODE";
+    open(my $fh, '>', $tmp) or return 0;
+    my $ok = print $fh $json->encode($data), "\n";
+    $ok = close($fh) && $ok;
+    return 1 if $ok && rename($tmp, $path);
+    unlink $tmp;
+    return 0;
+}
+
+sub plan { return read_json(roll_dir() . '/plan.json'); }
+sub asked { return read_json(roll_dir() . '/ask.json') // {}; }
+sub node_state { my ($n) = @_; return read_json(roll_dir() . "/node-$n.json"); }
+# Where a node is in this plan; one from an earlier plan doesn't count.
+sub state_in {
+    my ($plan, $n) = @_;
+    my $s = node_state($n);
+    return $s && $s->{id} eq $plan->{id} ? $s : { id => $plan->{id}, node => $n, state => 'waiting' };
+}
+
+sub is_node { return ($_[0] // '') =~ /\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\z/; }
+
+# Every node of the cluster and whether it is online, as this node sees it.
+sub members {
+    my $m = read_json("$PVE/.members") or return undef;
+    return { quorate => 1, online => { $NODE => 1 } } if !$m->{cluster};
+    my $l = $m->{nodelist} // {};
+    return { quorate => $m->{cluster}{quorate} ? 1 : 0, online => { map { $_ => $l->{$_}{online} ? 1 : 0 } keys %$l } };
+}
+
+# What a command prints, without its errors; undef when it fails.
+sub output {
+    my @cmd = @_;
+    my $pid = open(my $out, '-|') // return undef;
+    if (!$pid) {
+        open(STDIN, '<', '/dev/null');
+        open(STDERR, '>', '/dev/null');
+        $ENV{LC_ALL} = 'C';
+        { no warnings 'exec'; exec { $BIN{timeout} } $BIN{timeout}, 300, @cmd; }
+        POSIX::_exit(127);
+    }
+    local $/;
+    my $text = <$out> // '';
+    close $out;
+    return $? ? undef : $text;
+}
+sub pve_get {
+    my ($path, @more) = @_;
+    my $text = output($BIN{pvesh}, 'get', $path, @more, '--output-format', 'json') // die "Proxmox didn't answer about $path.\n";
+    my $data = eval { JSON::PP->new->utf8->allow_nonref->decode($text) };
+    die "Proxmox gave an answer about $path that makes no sense.\n" if $@;
+    return $data;
+}
+# The last line of a command's output that says something, for a reason.
+sub last_line { my ($t) = @_; my @l = grep { /\S/ } split /\n/, $t // ''; my $l = @l ? $l[-1] : 'no reason given'; $l =~ s/\A\s+|\s+\z//g; utf8::decode($l); return substr($l, 0, 300); }
+
+# ---- What a node looks like
+
+sub by_version { my @a = $_[0] =~ /(\d+)/g; my @b = $_[1] =~ /(\d+)/g; while (@a || @b) { my $c = (shift(@a) // -1) <=> (shift(@b) // -1); return $c if $c; } return 0; }
+
+# The kernel that starts next time: a pinned one, or the newest installed.
+sub next_kernel {
+    for my $pin ('next-boot-pin', 'proxmox-boot-pin') {
+        open(my $fh, '<', "$KERNEL_DIR/$pin") or next;
+        my $v = <$fh> // '';
+        return $1 if $v =~ /\A\s*(\S+)/;
+    }
+    my @k = sort { by_version($a, $b) } map { m{/vmlinuz-(\S+-pve)\z} ? $1 : () } glob "$BOOT_DIR/vmlinuz-*";
+    return $k[-1];
+}
+# Why this node needs a restart, or ''.
+sub restart_why {
+    my ($s) = @_;
+    my $k = next_kernel();
+    return "to use kernel $k" if defined $k && $k ne $KERNEL->();
+    return 'to use the new Ceph version' if $s && $s->{newceph};
+    return 'because an update asked for it' if -e $REBOOT_FLAG;
+    return '';
+}
+
+sub osds { return map { m{/ceph-(\d+)\z} ? $1 : () } glob "$OSD_DIR/ceph-*"; }
+sub ceph_json { my $t = output($BIN{ceph}, '--connect-timeout', 20, @_, '-f', 'json') // return undef; return eval { $json->decode($t) }; }
+sub mon_dir { my ($d) = glob "$MON_DIR/ceph-*"; return $d; }
+sub ceph_here { return osds() || mon_dir() ? 1 : 0; }
+# Ceph's own warnings, by name, without the ones someone muted.
+sub ceph_says {
+    my ($st) = @_;
+    my $h = ($st // ceph_json('status') // {})->{health}{checks} // {};
+    return { map { $_ => $h->{$_}{summary}{message} // $_ } grep { !$h->{$_}{muted} } keys %$h };
+}
+# What no node may go down with, or '': data that lacks a copy, or a monitor that is down. Other warnings don't count.
+sub ceph_trouble {
+    my $st = ceph_json('status') or return "Ceph doesn't answer";
+    if (my $m = ceph_says($st)->{MON_DOWN}) { return "Ceph lacks a monitor: $m"; }
+    my $pg = $st->{pgmap} // {};
+    my $bad = 0;
+    for my $p (@{ $pg->{pgs_by_state} // [] }) { $bad += $p->{count} if $p->{state_name} !~ /\Aactive\+clean/; }
+    return $bad ? "Ceph is still repairing $bad of $pg->{num_pgs} placement groups" : '';
+}
+
+sub failed_units { my $t = output($BIN{systemctl}, 'list-units', '--state=failed', '--plain', '--no-legend') // return (); return map { /\A\s*(\S+)/ ? $1 : () } split /\n/, $t; }
+
+sub ha_status { return pve_get('/cluster/ha/status/current'); }
+sub ha_guests { my ($st) = @_; return grep { ($_->{type} // '') eq 'service' } @$st; }
+sub ha_lrm { my ($st, $n) = @_; my ($l) = grep { ($_->{type} // '') eq 'lrm' && ($_->{node} // '') eq $n } @$st; return $l; }
+sub ha_runs { return ($_[0]{request_state} // 'started') =~ /\A(?:started|enabled)\z/; }
+sub in_maint { my ($l) = @_; return 0 if !$l; return $l->{'maintenance-requested'} ? 1 : 0 if defined $l->{'maintenance-requested'}; return ($l->{status} // '') =~ /maintenance mode/ ? 1 : 0; }
+
+sub all_guests { return grep { ($_->{type} // '') =~ /\A(?:qemu|lxc)\z/ && !$_->{template} } @{ pve_get('/cluster/resources', '--type', 'vm') }; }
+sub sid_of { my ($g) = @_; return ($g->{type} eq 'lxc' ? 'ct:' : 'vm:') . $g->{vmid}; }
+sub names { return join(', ', map { my $n = $_->{name} // ''; $n ne '' ? $n : $_->{vmid} } @_); }
+
+# Why a running guest that HA doesn't manage can't be moved while it runs, or ''.
+sub stuck_because {
+    my ($g) = @_;
+    my $base = "/nodes/$g->{node}/$g->{type}/$g->{vmid}";
+    if ($g->{type} eq 'qemu') {
+        my $m = eval { pve_get("$base/migrate") } or return "Proxmox didn't say whether it can move";
+        return 'uses a device of this node' if @{ $m->{local_resources} // [] };
+        return 'has a disk on this node' if grep { !$_->{cdrom} } @{ $m->{local_disks} // [] };
+        return 'has a CD of this node in its drive' if @{ $m->{local_disks} // [] };
+        return '';
+    }
+    my $c = eval { pve_get("$base/config") } or return "Proxmox didn't say whether it can move";
+    my %shared = map { $_->{storage} => $_->{shared} } @{ pve_get('/storage') };
+    for my $k (grep { /\A(?:rootfs|mp\d+)\z/ } keys %$c) {
+        return 'uses a folder of this node' if $c->{$k} =~ m{\A/};
+        my ($st) = $c->{$k} =~ /\A([^:,]+):/;
+        return 'has a disk on this node' if !defined $st || !$shared{$st};
+    }
+    return grep({ /\Adev\d+\z/ } keys %$c) ? 'uses a device of this node' : '';
+}
+
+# The package names an upgrade would install, and what it would remove.
+sub simulate {
+    my $t = output($BIN{apt}, '-s', 'dist-upgrade') // die "apt can't work out the upgrade. Run 'apt-get dist-upgrade' in a shell on $NODE to see why.\n";
+    my (%new, @gone);
+    for (split /\n/, $t) {
+        if (/\AInst (\S+)(?: \[([^\]]*)\])? \((\S+)/) { $new{$1} = [$2, $3]; }
+        elsif (/\ARemv (\S+)/) { push @gone, $1; }
+    }
+    return (\%new, \@gone);
+}
+# Why this upgrade isn't one to do by itself, or ''. `$bare`: Ceph runs nothing here, so its programs may take any step.
+sub refuse_upgrade {
+    my ($new, $gone, $bare) = @_;
+    my @lost = grep { /\A(?:proxmox-ve|pve-manager|pve-cluster|qemu-server|pve-container|pve-ha-manager|corosync|ceph-(?:mon|osd|mgr|mds))\z/ } @$gone;
+    return "The upgrade would remove " . join(', ', @lost) . '. Check the repositories first.' if @lost;
+    if (my $m = $new->{'pve-manager'}) {
+        my ($a, $b) = map { ($_ // '') =~ /\A(\d+)/ ? $1 : 0 } @$m;
+        return "This would go from Proxmox VE $a to $b. A new major version has steps of its own, so do that by hand." if $a && $b > $a;
+    }
+    if (my $c = !$bare && $new->{'ceph-common'}) {
+        my ($a, $b) = map { ($_ // '') =~ /\A(\d+)/ ? $1 : 0 } @$c;
+        return "This would go from Ceph $a to $b. A new major version has steps of its own, so do that by hand." if $a && $b > $a;
+    }
+    return '';
+}
+
+sub free_mb { my $t = output($BIN{df}, '--output=avail', '-m', '/') // return undef; return $t =~ /(\d+)\s*\z/ ? $1 : undef; }
+
+# How much an upgrade downloads and how much more it takes when it is done, in MB. Undef when apt doesn't say.
+sub upgrade_mb {
+    my $t = output($BIN{apt}, '-y', '--print-uris', 'dist-upgrade') // return undef;
+    my %mb = (B => 1e-6, kB => 1e-3, MB => 1, GB => 1e3);
+    my ($get, $unit) = $t =~ m{^Need to get ([\d.,]+) ([kMG]?B)[ /]}m;
+    my ($more, $unit2, $how) = $t =~ /^After this operation, ([\d.,]+) ([kMG]?B) (?:of additional )?disk space will be (used|freed)/m;
+    tr/,//d for grep { defined } $get, $more;
+    return { get => defined $get ? $get * $mb{$unit} : 0, more => defined $more ? $more * $mb{$unit2} * ($how eq 'used' ? 1 : -1) : 0 };
+}
+# Whether the disk that Ceph's monitor shares with the system gets too full for it, or ''. Ceph then warns, but works on.
+sub mon_disk_low {
+    my ($kernel) = @_;
+    my $dir = mon_dir() // return '';
+    return '' if ((stat $dir)[0] // 0) != ((stat $SYSTEM)[0] // 0);    # a disk of its own
+    my ($free, $size) = (output($BIN{df}, '--output=avail,size', '-m', '/') // '') =~ /(\d+)\s+(\d+)\s*\z/ or return '';
+    my $mb = upgrade_mb() or return '';
+    my ($min) = (output($BIN{ceph}, '--connect-timeout', 20, 'config', 'get', 'mon', 'mon_data_avail_warn') // '') =~ /\A(\d+)\s*\z/;
+    $min //= 30;
+    # A new kernel also gets a boot image, which apt doesn't count.
+    my $after = $free - $mb->{more} - ($kernel ? 100 : 0);
+    my ($now, $during, $end) = map { int(100 * $_ / $size) } $free, $after - $mb->{get}, $after;
+    return "Only $now% of the system disk is free. Ceph's monitor on this node warns at $min% or less." if $now <= $min;
+    return "About $end% of the system disk will be free after the upgrade. Ceph's monitor on this node warns at $min% or less." if $end <= $min;
+    return "About $during% of the system disk will be free during the upgrade, and $end% after it. Ceph's monitor on this node warns at $min% or less." if $during <= $min;
+    return '';
+}
+
+# Votes left when this node is down, and how many are needed. Undef on a node without a cluster.
+sub votes {
+    return undef if !-e "$PVE/corosync.conf";
+    my $t = output($BIN{quorum}, '-s') // return undef;
+    my ($total) = $t =~ /^Total votes:\s*(\d+)/m;
+    my ($need) = $t =~ /^Quorum:\s*(\d+)/m;
+    my ($own) = $t =~ /^\s*\S+\s+(\d+)\s.*\(local\)\s*$/m;
+    return undef if !defined $total || !defined $need;
+    return { left => $total - ($own // 1), need => $need };
+}
+# Why the cluster can't do without this node, or ''. Without quorum, HA restarts the nodes that are left.
+sub cant_miss {
+    my ($ha) = @_;
+    my $v = votes() or return '';
+    return '' if $v->{left} >= $v->{need};
+    return "Without $NODE the cluster has $v->{left} of the $v->{need} votes it needs, and then HA restarts the other nodes too." if grep { ha_runs($_) } ha_guests($ha);
+    return '';
+}
+
+# ---- The steps. Each can be done again from the start: after a restart, or when
+# the person presses "Try again". They die with a reason when the run has to stop.
+
+package EasyvisorAgent::Stop { sub new { my ($c, $why) = @_; return bless { why => $why }, $c; } }
+sub stop_run { die EasyvisorAgent::Stop->new($_[0]); }
+
+# Write this node's file. Nothing goes on until that worked, because after a
+# restart the file is all there is to go by.
+sub save {
+    my ($s) = @_;
+    $s->{at} = time;
+    my $until = time + $WAIT{files};
+    while (!try_write_json(roll_dir() . "/node-$NODE.json", $s)) {
+        note("rolling upgrade: can't write to $PVE yet") if time >= $until;
+        $until = time + $WAIT{files} if time >= $until;
+        sleep_s($POLL);
+    }
+}
+sub sleep_s { select(undef, undef, undef, $_[0]); }
+sub say_now { my ($s, $text) = @_; my $x = $s->{steps}{ $s->{step} } //= {}; return if ($x->{note} // '') eq $text; $x->{note} = $text; save($s); }
+sub warn_of { my ($s, $text) = @_; my $w = $s->{steps}{ $s->{step} }{warn} //= []; return if grep { $_ eq $text } @$w; push @$w, $text; save($s); }
+
+# Look again and again until $look returns ''. Until then it returns what is missing.
+sub wait_for {
+    my ($s, $secs, $look) = @_;
+    my $until = time + $secs;
+    while (1) {
+        my $missing = eval { $look->() };
+        if (ref $@) { die $@; }
+        $missing = $@ if $@;
+        chomp $missing;
+        return '' if $missing eq '';
+        return $missing if time >= $until;
+        say_now($s, $missing);
+        sleep_s($POLL);
+    }
+}
+
+sub cluster_trouble {
+    my ($plan) = @_;
+    my $m = members() or return "This node can't read $PVE";
+    return 'The cluster has no quorum' if !$m->{quorate};
+    my @off = grep { !$m->{online}{$_} } @{ $plan->{online} // $plan->{nodes} };
+    return join(', ', @off) . (@off > 1 ? ' are offline' : ' is offline') if @off;
+    return '';
+}
+
+sub step_check {
+    my ($plan, $s) = @_;
+    my $bad = cluster_trouble($plan);
+    stop_run("$bad. No other node goes down before that is solved.") if $bad ne '';
+    my $ha = ha_status();
+    my @ha = ha_guests($ha);
+    my ($fence) = grep { ($_->{type} // '') eq 'fencing' } @$ha;
+    stop_run('HA is disarmed, so it moves no guests. Arm it first.') if @ha && $fence && ($fence->{'armed-state'} // '') =~ /\Adisarm/;
+    my @err = grep { ($_->{node} // '') eq $NODE && ($_->{crm_state} // '') eq 'error' } @ha;
+    stop_run('HA has given up on ' . join(', ', map { $_->{sid} } @err) . '. Solve that first, because HA moves nothing that has an error.') if @err;
+    if (ceph_here()) {
+        my $c = wait_for($s, $WAIT{ceph}, \&ceph_trouble);
+        stop_run("$c.") if $c ne '';
+        $s->{cephsaid} //= ceph_says();    # so that the health check can tell what is new
+    }
+
+    my $busy = wait_for($s, $WAIT{busy}, sub {
+        my @t = grep { ($_->{type} // '') =~ $BUSY && !$_->{endtime} } @{ pve_get("/nodes/$NODE/tasks", '--source', 'active') };
+        return @t ? 'Waiting for ' . (@t > 1 ? scalar(@t) . ' tasks' : 'a task') . ' to end (' . join(', ', map { $_->{type} . ($_->{id} ? " $_->{id}" : '') } @t) . ')' : '';
+    });
+    stop_run("$busy took too long.") if $busy ne '';
+
+    say_now($s, 'Reading the package lists');
+    my ($code, $out) = run_child($BIN{apt}, 'update', '-o', 'DPkg::Lock::Timeout=600');
+    stop_run('The package lists could not be read: ' . last_line($out)) if $code;
+    my ($new, $gone) = simulate();
+    my $no = refuse_upgrade($new, $gone);
+    stop_run($no) if $no ne '';
+    $s->{packages} = scalar keys %$new;
+    $s->{newceph} = 1 if ceph_here() && grep { /\Aceph-(?:osd|mon|common)\z/ } keys %$new;
+    my $pending = $plan->{restart} ? restart_why() : '';
+    if (!%$new && $pending eq '') { $s->{nothing} = 1; say_now($s, 'Nothing to install'); return; }
+    my $mb = free_mb();
+    stop_run("Only $mb MB are free on this node's system disk. An upgrade needs at least 1000.") if defined $mb && $mb < 1000;
+    if ($plan->{restart}) { my $v = cant_miss($ha); stop_run($v) if $v ne ''; }
+    $s->{failed} = [failed_units()];
+    say_now($s, $s->{packages} == 1 ? '1 package to install' : "$s->{packages} packages to install");
+}
+
+sub migrate {
+    my ($g, $to) = @_;
+    my @how = $g->{type} eq 'lxc' ? ('--restart', 1) : ('--online', 1);
+    my ($code, $out) = run_child($BIN{pvesh}, 'create', "/nodes/$g->{node}/$g->{type}/$g->{vmid}/migrate", '--target', $to, @how);
+    my ($now) = grep { $_->{vmid} == $g->{vmid} } all_guests();
+    return '' if $now && $now->{node} eq $to;
+    return last_line($out);
+}
+# The node with the most free memory that has room for a guest, or undef.
+sub room_for {
+    my ($g, $ha) = @_;
+    my @n = grep { $_->{node} ne $NODE && ($_->{status} // '') eq 'online' && !in_maint(ha_lrm($ha, $_->{node})) } @{ pve_get('/cluster/resources', '--type', 'node') };
+    my ($best) = sort { ($b->{maxmem} - $b->{mem}) <=> ($a->{maxmem} - $a->{mem}) || $a->{node} cmp $b->{node} } @n;
+    return $best && $best->{maxmem} * 0.95 - $best->{mem} > ($g->{maxmem} // 0) ? $best->{node} : undef;
+}
+
+sub step_away {
+    my ($plan, $s) = @_;
+    my $ha = ha_status();
+    my $lrm = ha_lrm($ha, $NODE);
+    my %ha = map { $_->{sid} => $_ } ha_guests($ha);
+    if ($lrm) {
+        # Kept from the first try: later the guests are gone, and maintenance mode is on because of us.
+        $s->{hadmaint} //= in_maint($lrm);
+        $s->{ha} //= [sort map { $_->{sid} } grep { ($_->{node} // '') eq $NODE && ha_runs($_) } values %ha];
+        save($s);
+        if (!in_maint($lrm) && !$lrm->{'maintenance-request-queued'}) {
+            my ($code, $out) = run_child($BIN{ha}, 'crm-command', 'node-maintenance', 'enable', $NODE);
+            stop_run('Maintenance mode could not be turned on: ' . last_line($out)) if $code;
+        }
+        my $left = wait_for($s, $WAIT{away}, sub {
+            my $st = ha_status();
+            my $l = ha_lrm($st, $NODE);
+            return 'Waiting for HA to turn maintenance mode on' if !in_maint($l) || $l->{'maintenance-request-queued'};
+            my @here = grep { ($_->{node} // '') eq $NODE && ha_runs($_) } ha_guests($st);
+            return @here ? 'HA still has to move ' . join(', ', map { $_->{sid} } @here) : '';
+        });
+        stop_run("$left. That took too long.") if $left ne '';
+    } else {
+        say_now($s, "HA isn't used here, so there is no maintenance mode to turn on");
+    }
+
+    my %was = map { $_->{vmid} => 1 } @{ $s->{moved} // [] };
+    my @here = grep { $_->{node} eq $NODE && ($_->{status} // '') eq 'running' } all_guests();
+    if (($plan->{others} // 'move') eq 'move') {
+        for my $g (@here) {
+            next if $ha{ sid_of($g) } && ha_runs($ha{ sid_of($g) });
+            next if stuck_because($g) ne '';
+            my $to = room_for($g, $ha);
+            if (!$to) { warn_of($s, names($g) . ' stays here: no other node has room for it'); next; }
+            say_now($s, 'Moving ' . names($g) . " to $to");
+            push @{ $s->{moved} }, { vmid => $g->{vmid}, type => $g->{type}, name => $g->{name}, to => $to } if !$was{ $g->{vmid} };
+            for my $m (@{ $s->{moved} }) { $m->{to} = $to if $m->{vmid} == $g->{vmid}; }
+            save($s);    # before moving, so it comes back whatever happens
+            my $why = migrate($g, $to);
+            next if $why eq '';
+            $s->{moved} = [grep { $_->{vmid} != $g->{vmid} } @{ $s->{moved} }];
+            warn_of($s, names($g) . " could not be moved: $why");
+        }
+    }
+    @here = grep { $_->{node} eq $NODE && ($_->{status} // '') eq 'running' } all_guests();
+    # These go down with the node if it restarts, and have to run again after.
+    my %know = map { $_->{vmid} => $_ } @{ $s->{stay} // [] }, map { { vmid => $_->{vmid}, type => $_->{type}, name => $_->{name} } } @here;
+    $s->{stay} = [map { $know{$_} } sort { $a <=> $b } keys %know];
+    my $n = @{ $s->{ha} // [] } + @{ $s->{moved} // [] };
+    say_now($s, ($n ? ($n == 1 ? '1 guest moved away' : "$n guests moved away") : 'No guests to move') . (@here ? '. Still here: ' . names(@here) : ''));
+}
+
+sub step_upgrade {
+    my ($plan, $s) = @_;
+    return say_now($s, 'Nothing to install') if !$s->{packages};
+    # A service that was started again may find its earlier upgrade still going.
+    while (!upgrade_lock()) { say_now($s, 'The upgrade that was started before is still running'); sleep_s($POLL); }
+    say_now($s, $s->{packages} == 1 ? 'Installing 1 package' : "Installing $s->{packages} packages");
+    my ($code, $out) = run_child($^X, $SELF, 'task', 'upgrade');
+    ($code, $out) = run_child($^X, $SELF, 'upgrade') if $code == 3;    # Proxmox couldn't record a task, and nothing ran
+    $s->{upid} = $1 if $out =~ /^EV-UPID (UPID:\S+)$/m;
+    my ($why) = $out =~ /^EV-FAILED (.*)$/m;
+    save($s);
+    ($why = $why // last_line($out)) =~ s/\.\z//;
+    stop_run("The upgrade failed: $why." . ($s->{upid} ? " The task on $NODE has all of it." : '')) if $code || $out =~ /^EV-FAILED/m;
+    my ($left) = simulate();
+    stop_run('The upgrade ended, but ' . scalar(keys %$left) . ' packages are still waiting.') if %$left;
+    # What was downloaded isn't needed any more, and can be a gigabyte.
+    run_child($BIN{apt}, 'clean');
+    say_now($s, $s->{packages} == 1 ? '1 package installed' : "$s->{packages} packages installed");
+}
+
+# Held by the program that upgrades, and not by what it starts. Empty when an upgrade runs already.
+sub upgrade_lock {
+    open(my $lock, '>', "$ROLL_RUN/easyvisor-upgrade.lock") or die "Can't start the upgrade: $!\n";
+    return flock($lock, Fcntl::LOCK_EX() | Fcntl::LOCK_NB()) ? $lock : undef;
+}
+
+# The upgrade itself, for step_upgrade: in a Proxmox task, or without one.
+sub upgrade {
+    $ENV{DEBIAN_FRONTEND} = 'noninteractive';
+    $ENV{APT_LISTCHANGES_FRONTEND} = 'none';
+    $ENV{LC_ALL} = 'C';
+    # Finish what an interrupted upgrade left, then the rest. Settings that were changed on the node stay.
+    my @keep = ('--force-confdef', '--force-confold');
+    for my $cmd ([$BIN{dpkg}, @keep, '--configure', '-a'],
+        [$BIN{apt}, '-y', '-o', 'DPkg::Lock::Timeout=600', '-o', 'Dpkg::Use-Pty=0', (map { ('-o', "Dpkg::Options::=$_") } @keep), 'dist-upgrade']) {
+        my ($code) = run_shown(@$cmd);
+        die((@$cmd > 6 ? 'apt-get' : 'dpkg') . " ended with exit code $code\n") if $code;
+    }
+}
+
+sub boot_id { open(my $fh, '<', $BOOT_ID) or return ''; my $l = <$fh> // ''; chomp $l; return $l; }
+
+sub step_restart {
+    my ($plan, $s) = @_;
+    if (defined $s->{boot}) {
+        return say_now($s, 'Restarted') if boot_id() ne $s->{boot};
+        delete $s->{boot};    # it never went down: decide again
+    }
+    my $why = restart_why($s);
+    return say_now($s, 'Not needed') if $why eq '';
+    if (!$plan->{restart}) { say_now($s, 'Not restarted'); return warn_of($s, "Still needs a restart $why"); }
+    my $bad = cluster_trouble($plan);
+    $bad = cant_miss(ha_status()) if $bad eq '';
+    stop_run($bad) if $bad ne '';
+    my @here = grep { ($_->{node} // '') eq $NODE && ha_runs($_) } ha_guests(ha_status());
+    stop_run('HA put ' . join(', ', map { $_->{sid} } @here) . ' back on this node') if @here && ha_lrm(ha_status(), $NODE);
+    if (my @osds = osds()) {
+        $s->{noout} = 1;
+        save($s);
+        my ($code, $out) = run_child($BIN{ceph}, 'osd', 'set-group', 'noout', $NODE);
+        stop_run('Ceph could not be told that this node restarts: ' . last_line($out)) if $code;
+        my $wait = wait_for($s, $WAIT{down}, sub { return defined output($BIN{ceph}, '--connect-timeout', 20, 'osd', 'ok-to-stop', @osds) ? '' : "Ceph can't do without this node's disks yet"; });
+        stop_run($wait) if $wait ne '';
+    }
+    $s->{boot} = boot_id();
+    say_now($s, "Restarting $why");
+    note("rolling upgrade: restarting this node $why");
+    my ($code, $out) = run_child($BIN{systemctl}, 'reboot');
+    stop_run('The node could not be restarted: ' . last_line($out)) if $code;
+    # This service ends with the node. Still being here later means that it didn't go down.
+    my $until = time + $WAIT{restart};
+    sleep_s($POLL) while time < $until;
+    delete $s->{boot};
+    stop_run("The node was told to restart, but it is still running after " . int($WAIT{restart} / 60) . ' minutes. A guest may not be shutting down.');
+}
+
+my @SERVICES = qw(pve-cluster pvedaemon pveproxy pvestatd pve-ha-crm pve-ha-lrm);
+
+sub step_health {
+    my ($plan, $s) = @_;
+    my %asked;
+    my $bad = wait_for($s, $WAIT{health}, sub {
+        my $c = cluster_trouble($plan);
+        return $c if $c ne '';
+        my @down = grep { !defined output($BIN{systemctl}, 'is-active', "$_.service") } @SERVICES, (-e "$PVE/corosync.conf" ? 'corosync' : ());
+        return 'Not running yet: ' . join(', ', @down) if @down;
+        # Guests that went down with the node: Proxmox starts some by itself, the rest is ours.
+        my %now = map { $_->{vmid} => $_ } all_guests();
+        my @off = grep { $now{ $_->{vmid} } && $now{ $_->{vmid} }{node} eq $NODE && ($now{ $_->{vmid} }{status} // '') ne 'running' } @{ $s->{stay} // [] };
+        if (@off) {
+            # Not while Proxmox is still starting its own.
+            my $sys = output($BIN{systemctl}, 'show', '-p', 'ActiveState', 'pve-guests.service') // '';
+            if ($sys !~ /=activating/) { for my $g (@off) { run_child($BIN{pvesh}, 'create', "/nodes/$NODE/$g->{type}/$g->{vmid}/status/start") if !$asked{ $g->{vmid} }++; } }
+            return 'Waiting for ' . names(@off) . ' to start';
+        }
+        return '';
+    });
+    my @bad = $bad eq '' ? () : ($bad);
+    if ($s->{noout}) {
+        my ($code, $out) = run_child($BIN{ceph}, 'osd', 'unset-group', 'noout', $NODE);
+        if ($code) { push @bad, 'Ceph still thinks that this node restarts: ' . last_line($out); } else { delete $s->{noout}; save($s); }
+    }
+    my $still = '';
+    if (ceph_here()) {
+        my $c = wait_for($s, $WAIT{ceph}, \&ceph_trouble);
+        push @bad, $c if $c ne '';
+        # Some of Ceph's warnings go away by themselves soon after a restart. The others are named, but don't stop the run.
+        my ($old, $says) = ($s->{cephsaid} // {}, {});
+        my $new = sub { $says = ceph_says(); return grep { $_ ne 'MON_DOWN' && ($old->{$_} // '') ne $says->{$_} } sort keys %$says; };
+        wait_for($s, $WAIT{settle}, sub { my @n = $new->(); return @n ? 'Ceph warns: ' . join('. ', map { $says->{$_} } @n) : ''; });
+        warn_of($s, "Ceph warns: $says->{$_}") for $new->();
+        $still = join('. ', map { $says->{$_} } grep { ($old->{$_} // '') eq $says->{$_} } sort keys %$says);
+    }
+    my %before = map { $_ => 1 } @{ $s->{failed} // [] };
+    my @units = grep { !$before{$_} } failed_units();
+    push @bad, 'Failed since the upgrade: ' . join(', ', @units) if @units;
+    my $k = next_kernel();
+    warn_of($s, 'Started with kernel ' . $KERNEL->() . ", not $k") if $plan->{restart} && defined $k && $k ne $KERNEL->();
+    if (@bad) {
+        stop_run(join('. ', @bad)) if $plan->{strict};
+        warn_of($s, $_) for @bad;
+    }
+    my $warned = @{ $s->{steps}{health}{warn} // [] };
+    say_now($s, (@bad ? 'Went on with problems' : $warned ? 'Healthy, with something to look at' : $still ne '' ? 'No new problems found' : 'No problems found')
+        . ($still ne '' ? ". Ceph warned about this before too: $still" : ''));
+}
+
+sub step_back {
+    my ($plan, $s) = @_;
+    leave_maint($s);
+    if (my @ha = @{ $s->{ha} // [] }) {
+        if (!$s->{hadmaint}) {
+            my $left = wait_for($s, $WAIT{back}, sub {
+                my %g = map { $_->{sid} => $_ } ha_guests(ha_status());
+                my @out = grep { $g{$_} && ha_runs($g{$_}) && ($g{$_}{node} ne $NODE || ($g{$_}{crm_state} // '') ne 'started') } @ha;
+                return @out ? 'HA still has to bring back ' . join(', ', @out) : '';
+            });
+            warn_of($s, $left) if $left ne '';
+        }
+    }
+    bring_back($s);
+    say_now($s, 'Done');
+}
+
+# Undo what this run changed on the node. Also when the run ends early.
+sub leave_maint {
+    my ($s) = @_;
+    return if !defined $s->{hadmaint} || $s->{hadmaint};    # HA isn't used, or someone else turned it on
+    my $l = ha_lrm(ha_status(), $NODE);
+    return if !in_maint($l) && !$l->{'maintenance-request-queued'};
+    my ($code, $out) = run_child($BIN{ha}, 'crm-command', 'node-maintenance', 'disable', $NODE);
+    stop_run('Maintenance mode could not be turned off: ' . last_line($out)) if $code;
+    my $left = wait_for($s, $WAIT{back}, sub { my $x = ha_lrm(ha_status(), $NODE); return in_maint($x) || $x->{'maintenance-request-queued'} || ($x->{status} // '') =~ /maintenance mode/ ? 'Waiting for HA to turn maintenance mode off' : ''; });
+    stop_run("$left. That took too long.") if $left ne '';
+}
+sub bring_back {
+    my ($s) = @_;
+    for my $m (@{ $s->{moved} // [] }) {
+        my ($g) = grep { $_->{vmid} == $m->{vmid} } all_guests();
+        next if !$g || $g->{node} ne $m->{to};    # gone, back already, or moved by someone else since
+        next if ($g->{status} // '') ne 'running';
+        say_now($s, 'Moving ' . names($g) . ' back');
+        my $why = migrate($g, $NODE);
+        warn_of($s, names($g) . " is still on $m->{to}: $why") if $why ne '';
+    }
+}
+
+my %DO = (check => \&step_check, away => \&step_away, upgrade => \&step_upgrade, restart => \&step_restart, health => \&step_health, back => \&step_back);
+
+# Work on this node from the step it is at, to the end or until something is wrong.
+sub take_turn {
+    my ($plan, $s) = @_;
+    $s->{started} //= time;
+    $s->{state} = 'running';
+    $s->{step} //= $STEPS[0];
+    delete $s->{why};
+    while (1) {
+        my $step = $s->{step};
+        $s->{steps}{$step} //= {};
+        $s->{steps}{$step}{from} //= time;
+        save($s);
+        eval { $DO{$step}->($plan, $s); 1 } or do {
+            my $why = ref $@ ? $@->{why} : $@;
+            chomp $why;
+            @$s{qw(state why)} = ('stopped', $why);
+            note("rolling upgrade: stopped at '$step': $why");
+            return save($s);
+        };
+        $s->{steps}{$step}{to} = time;
+        my ($at) = grep { $STEPS[$_] eq $step } 0 .. $#STEPS;
+        last if $s->{nothing} || $at == $#STEPS;
+        $s->{step} = $STEPS[$at + 1];
+    }
+    @$s{qw(state ended)} = ('done', time);
+    save($s);
+}
+
+# The person gave up on this node: put back what can be put back.
+sub give_up {
+    my ($s, $state) = @_;
+    eval {
+        if ($s->{noout}) { run_child($BIN{ceph}, 'osd', 'unset-group', 'noout', $NODE); delete $s->{noout}; }
+        leave_maint($s);
+        bring_back($s);
+        1;
+    } or do { my $e = ref $@ ? $@->{why} : $@; chomp $e; $s->{why} = $e; };
+    @$s{qw(state ended)} = ($state, time);
+    save($s);
+}
+
+# Whether it is this node's turn, or what it waits for: a node, 'pause', 'time' or 'person'.
+sub turn_of {
+    my ($plan, $ask, $me, $state, $now) = @_;
+    my $before;
+    for my $n (@{ $plan->{nodes} }) {
+        last if $n eq $me;
+        return $n if !$OVER{ $state->($n)->{state} };
+        $before = $n if $state->($n)->{state} eq 'done' && !$state->($n)->{nothing};
+    }
+    return 'pause' if $ask->{pause};
+    return '' if !defined $before || ($ask->{go} // '') eq $before;
+    return 'person' if !defined $plan->{pause};
+    return $now < ($state->($before)->{ended} // 0) + $plan->{pause} * 60 ? 'time' : '';
+}
+
+sub plan_over { my ($plan) = @_; return !grep { !$OVER{ state_in($plan, $_)->{state} } } @{ $plan->{nodes} }; }
+
+# The service. Returns when there is nothing left for this node to do.
+sub roll {
+    $ENV{LC_ALL} = 'C';
+    open(my $lock, '>', "$ROLL_RUN/easyvisor-rolling.lock") or die "Can't start: $!\n";
+    flock($lock, Fcntl::LOCK_EX() | Fcntl::LOCK_NB()) or die "It is running already.\n";
+    my $ready = roll_dir() . "/ready-$NODE.json";
+    my $until = time + $WAIT{plan};
+    while (1) {
+        if (!pve_there()) { sleep_s($POLL); next; }
+        my $plan = plan();
+        my $old = node_state($NODE);
+        # Left from a run that went on without this node.
+        if ($old && (!$plan || $old->{id} ne $plan->{id}) && $old->{state} =~ /\A(?:running|stopped)\z/) { give_up($old, 'ended'); }
+        my $mine = $plan && grep { $_ eq $NODE } @{ $plan->{nodes} };
+        my $s = $mine ? state_in($plan, $NODE) : undef;
+        if (!$mine || $OVER{ $s->{state} }) {
+            # Started for a run that isn't there yet, or done.
+            last if time >= $until || ($mine && ($s->{ended} // 0) >= $until - $WAIT{plan});
+            try_write_json($ready, { at => time, version => $VERSION }) if !-e $ready;
+            sleep_s($POLL);
+            next;
+        }
+        unlink $ready;
+        my $ask = asked();
+        $ask = {} if ($ask->{id} // '') ne $plan->{id};
+        my $again = $ask->{again}{$NODE} // 0;
+        if ($s->{state} eq 'waiting' && ($ask->{end} || $ask->{skip}{$NODE})) { @$s{qw(state ended)} = ($ask->{end} ? 'ended' : 'skipped', time); save($s); }
+        elsif ($s->{state} eq 'stopped' && ($ask->{end} || $ask->{skip}{$NODE})) { give_up($s, $ask->{end} ? 'ended' : 'skipped'); }
+        elsif ($s->{state} eq 'stopped' && $again > ($s->{again} // 0)) { $s->{again} = $again; take_turn($plan, $s); }
+        elsif ($s->{state} eq 'running') { take_turn($plan, $s); }    # this service, or the node, was restarted
+        elsif ($s->{state} eq 'waiting' && turn_of($plan, $ask, $NODE, sub { state_in($plan, $_[0]) }, time) eq '') { take_turn($plan, $s); }
+        else { sleep_s($POLL); }
+    }
+    unlink $ready;
+    # Only for the run: nothing of it stays on the node.
+    run_child($BIN{systemctl}, 'disable', 'easyvisor-rolling.service');
+    unlink $UNIT;
+    return 0;
+}
+
+# ---- What Easyvisor can ask
+
+# What a run would do on this node, without changing anything.
+sub roll_check {
+    need_root('Upgrading a node');
+    my (@stop, @warn, @cephsays);
+    my $m = members() or die "This node can't read $PVE.\n";
+    my $ha = ha_status();
+    my %ha = map { $_->{sid} => $_ } ha_guests($ha);
+    my ($new, $gone) = simulate();
+    my $no = refuse_upgrade($new, $gone);
+    push @stop, $no if $no ne '';
+    my $mb = free_mb();
+    push @stop, "Only $mb MB are free on the system disk. An upgrade needs at least 1000." if defined $mb && $mb < 1000;
+    my $v = cant_miss($ha);
+    push @stop, $v if $v ne '';
+    my $kernel = grep { /\A(?:proxmox|pve)-kernel-\d/ } keys %$new;
+    if (ceph_here()) {
+        my $c = ceph_trouble();
+        push @warn, "$c. The run waits for that." if $c ne '';
+        my $says = ceph_says();
+        @cephsays = map { $says->{$_} } grep { $_ ne 'MON_DOWN' } sort keys %$says;
+        $c = %$new ? mon_disk_low($kernel) : '';
+        push @warn, $c if $c ne '';
+    }
+    my @run = grep { $_->{node} eq $NODE && ($_->{status} // '') eq 'running' } all_guests();
+    my (@byha, @move, @stay);
+    for my $g (@run) {
+        my $x = { vmid => $g->{vmid}, type => $g->{type}, name => $g->{name} };
+        if ($ha{ sid_of($g) } && ha_runs($ha{ sid_of($g) })) { push @byha, $x; next; }
+        $x->{why} = stuck_because($g);
+        if ($x->{why} eq '') { delete $x->{why}; push @move, $x; } else { push @stay, $x; }
+    }
+    my $lrm = ha_lrm($ha, $NODE);
+    push @warn, 'It is in maintenance mode already, and stays in it after the upgrade.' if in_maint($lrm);
+    return { node => $NODE, packages => scalar(keys %$new), kernel => $kernel ? JSON::PP::true : JSON::PP::false, restart => restart_why(), ceph => (ceph_here() ? JSON::PP::true : JSON::PP::false),
+        ha => $lrm ? JSON::PP::true : JSON::PP::false, stop => \@stop, warn => \@warn, cephsays => \@cephsays, byha => \@byha, move => \@move, stay => \@stay, quorate => $m->{quorate} };
+}
+
+sub unit_text { return <<"END"; }
+# Written by Easyvisor for a rolling upgrade, and removed when that is over.
+[Unit]
+Description=Easyvisor rolling upgrade
+ConditionPathExists=$SELF
+Wants=network-online.target
+After=network-online.target pve-cluster.service corosync.service pvedaemon.service pve-ha-lrm.service
+
+[Service]
+ExecStart=/usr/bin/perl $SELF roll
+Restart=on-failure
+RestartSec=10
+# An upgrade that is running goes on when this service stops.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target
+END
+
+# Start the service on this node. It waits for a plan.
+sub roll_join {
+    need_root('Upgrading a node');
+    my $plan = plan();
+    die "A rolling upgrade is running already.\n" if $plan && grep { $_ eq $NODE } @{ $plan->{nodes} } and !$OVER{ state_in($plan, $NODE)->{state} };
+    unlink roll_dir() . "/ready-$NODE.json";
+    open(my $fh, '>', $UNIT) or die "Can't write $UNIT: $!\n";
+    print $fh unit_text();
+    close $fh or die "Can't write $UNIT: $!\n";
+    for my $c (['daemon-reload'], ['enable', 'easyvisor-rolling.service'], ['restart', 'easyvisor-rolling.service']) {
+        my ($code, $out) = run_child($BIN{systemctl}, @$c);
+        die "The service for the upgrade didn't start on $NODE: " . last_line($out) . "\n" if $code;
+    }
+    return { node => $NODE };
+}
+
+# Write the plan, once the service on every node of it waits. That starts the run.
+sub roll_start {
+    my ($p) = @_;
+    need_root('Upgrading a node');
+    my @nodes = ref $p->{nodes} eq 'ARRAY' ? @{ $p->{nodes} } : ();
+    my %seen;
+    die "Those aren't nodes to upgrade.\n" if !@nodes || grep { !is_node($_) || $seen{$_}++ } @nodes;
+    die "That isn't a number of minutes.\n" if defined $p->{pause} && $p->{pause} !~ /\A[0-9]{1,4}\z/;
+    die "That isn't a choice for the other guests.\n" if ($p->{others} // 'move') !~ /\A(?:move|stay)\z/;
+    my $m = members() or die "This node can't read $PVE.\n";
+    die "The cluster has no quorum.\n" if !$m->{quorate};
+    my @off = grep { !$m->{online}{$_} } @nodes;
+    die join(', ', @off) . (@off > 1 ? ' are' : ' is') . " offline.\n" if @off;
+    my $old = plan();
+    # A node that is gone for good doesn't stand in the way; one that is there does.
+    my @busy = $old ? grep { $m->{online}{$_} && !$OVER{ state_in($old, $_)->{state} } } @{ $old->{nodes} } : ();
+    die 'A rolling upgrade is running already, on ' . join(', ', @busy) . ".\n" if @busy;
+
+    my ($until, @not) = (time + 30);
+    while (1) {
+        @not = grep { my $r = read_json(roll_dir() . "/ready-$_.json"); !$r || time - $r->{at} > $WAIT{plan} } @nodes;
+        last if !@not || time >= $until;
+        sleep_s(0.5);
+    }
+    die 'Nothing was started, because the service for the upgrade is not ready on ' . join(', ', @not) . ".\n" if @not;
+
+    my $id = join('-', time, map { sprintf '%04x', int rand 65536 } 1, 2);
+    my $plan = { id => $id, nodes => \@nodes, online => [sort grep { $m->{online}{$_} } keys %{ $m->{online} }], started => time,
+        pause => defined $p->{pause} ? $p->{pause} + 0 : undef, strict => $p->{strict} ? 1 : 0, restart => $p->{restart} ? 1 : 0, others => $p->{others} // 'move' };
+    try_write_json(roll_dir() . '/ask.json', { id => $id }) && try_write_json(roll_dir() . '/plan.json', $plan) or die "Can't write to $PVE: $!\n";
+    note('started a rolling upgrade of ' . join(', ', @nodes));
+    return { id => $id };
+}
+
+# Everything about the last run, and which nodes are online.
+sub roll_status {
+    need_root('Following an upgrade');
+    my $plan = plan() or return { now => time, plan => undef };
+    my $m = members() or die "This node can't read $PVE.\n";
+    my $ask = asked();
+    $ask = {} if ($ask->{id} // '') ne $plan->{id};
+    my $state = sub { state_in($plan, $_[0]) };
+    my ($next) = grep { !$OVER{ $state->($_)->{state} } } @{ $plan->{nodes} };
+    return { now => time, plan => $plan, ask => $ask, quorate => $m->{quorate}, online => $m->{online}, nodes => [map { $state->($_) } @{ $plan->{nodes} }],
+        # What the next node waits for, when nobody is working.
+        waits => defined $next && $state->($next)->{state} eq 'waiting' ? turn_of($plan, $ask, $next, $state, time) : '' };
+}
+
+# Pause, go on, try again, skip a node, or end the run.
+sub roll_ask {
+    my ($p) = @_;
+    need_root('Steering an upgrade');
+    my ($what, $node) = ($p->{what} // '', $p->{node});
+    my $plan = plan() or die "There is no rolling upgrade.\n";
+    die "That was about an earlier rolling upgrade.\n" if ($p->{run} // '') ne $plan->{id};
+    my $ask = asked();
+    $ask = { id => $plan->{id} } if ($ask->{id} // '') ne $plan->{id};
+    if ($what eq 'pause') { $ask->{pause} = 1; }
+    elsif ($what eq 'go') {
+        delete $ask->{pause};
+        # Also ends the wait after the node that was done last.
+        for my $n (@{ $plan->{nodes} }) { my $s = state_in($plan, $n); last if !$OVER{ $s->{state} }; $ask->{go} = $n if $s->{state} eq 'done' && !$s->{nothing}; }
+    }
+    elsif ($what eq 'end') { $ask->{end} = 1; }
+    elsif ($what eq 'again' || $what eq 'skip') {
+        die "That node isn't part of it.\n" if !defined $node || !grep { $_ eq $node } @{ $plan->{nodes} };
+        my $s = state_in($plan, $node);
+        die "$node isn't stopped.\n" if $s->{state} ne 'stopped' && !($what eq 'skip' && $s->{state} eq 'waiting');
+        if ($what eq 'skip') { $ask->{skip}{$node} = 1; } else { $ask->{again}{$node} = ($s->{again} // 0) + 1; }
+    }
+    else { die "That can't be asked.\n"; }
+    try_write_json(roll_dir() . '/ask.json', $ask) or die "Can't write to $PVE: $!\n";
+    note("rolling upgrade: asked to $what" . (defined $node ? " ($node)" : ''));
+    return $ask;
+}
+
+# ---- Rebuilding a node ---------------------------------------------------------
+# Before a node is reinstalled it saves its settings in
+# the cluster's root-only folder, so every other node still has them. After that
+# a node of the cluster lets the reinstalled one join again, and the node puts
+# its settings back itself.
+#
+#   priv/easyvisor/node-NAME.json   what the node saved; only root can read it
+#   priv/easyvisor/run-NAME.json    how far removing or rebuilding it is
+
+our $ROOT = '';    # changed by the tests only: where this node's files are
+our $HOME_DIR = '/opt/easyvisor';
+our $PRODUCT = '/sys/class/dmi/id/product_uuid';
+our $NET = '/sys/class/net';
+our $CMDLINE = '/proc/cmdline';
+our %NET_WAIT = (undo => 90, back => 75, member => 90, lost => 20, osds => 180, mon => 90);
+$BIN{$_} //= "/usr/bin/$_" for qw(ssh pveversion pveceph findmnt lsblk dpkg_query apt_mark ssh_keygen ssh_keyscan pvesubscription);
+$BIN{$_} //= "/usr/sbin/$_" for qw(pvs lvs zpool useradd usermod chpasswd ifreload ip update_initramfs update_grub proxmox_boot_tool ceph_volume);
+$BIN{pvecm} //= '/usr/bin/pvecm';
+s{_}{-}g for @BIN{qw(dpkg_query apt_mark ssh_keygen ssh_keyscan update_initramfs update_grub proxmox_boot_tool ceph_volume)};
+$BIN{$_} //= "/usr/bin/$_" for qw(timedatectl tar bash);
+
+my $FILE_MAX = 128 * 1024;
+my $SAVE_MAX = 600 * 1024;    # a file in /etc/pve can hold 1 MB, and base64 makes this 800 KB
+
+# What is saved without asking, by the group it is put back with.
+my @SAVED = (
+    [network => qw(/etc/network/interfaces /etc/network/interfaces.d/*)],
+    [names => qw(/etc/hosts /etc/resolv.conf /etc/timezone)],
+    [system => qw(/etc/sysctl.conf /etc/sysctl.d/* /etc/modules /etc/modules-load.d/* /etc/modprobe.d/* /etc/udev/rules.d/* /etc/vzdump.conf /etc/default/pveproxy /etc/chrony/chrony.conf /etc/chrony/conf.d/* /etc/postfix/main.cf /etc/aliases /etc/smartd.conf)],
+    [apt => qw(/etc/apt/sources.list /etc/apt/sources.list.d/* /etc/apt/keyrings/* /etc/apt/trusted.gpg.d/* /etc/apt/preferences.d/* /etc/apt/apt.conf.d/*)],
+    [disks => qw(/etc/fstab /etc/systemd/system/*.mount)],
+    [own => qw(/etc/cron.d/* /var/spool/cron/crontabs/* /etc/systemd/system/*.service /etc/systemd/system/*.timer /etc/systemd/system/*.path /usr/local/bin/* /usr/local/sbin/* /etc/default/easyvisor /root/.bashrc /root/.profile /root/.bash_aliases)],
+);
+my @GROUPS = qw(names system kernel apt users own disks big ceph network);
+
+sub keep_dir { return "$PVE/priv/easyvisor"; }
+sub saved_of { my ($n) = @_; return read_json(keep_dir() . "/node-$n.json"); }
+sub run_of { my ($n) = @_; return read_json(keep_dir() . "/run-$n.json"); }
+sub keep_json {
+    my ($name, $data) = @_;
+    mkdir "$PVE/priv"; mkdir keep_dir();
+    write_pve(keep_dir() . "/$name.json", $json->encode($data) . "\n");
+}
+
+sub slurp {
+    my ($path) = @_;
+    open(my $fh, '<', $path) or return undef;
+    local $/;
+    return scalar(<$fh>) // '';
+}
+sub spew {
+    my ($path, $data, $mode) = @_;
+    my $tmp = "$path.easyvisor-new";
+    open(my $fh, '>', $tmp) or die "Can't write $path: $!\n";
+    chmod $mode // 0644, $tmp;
+    my $ok = print $fh $data;
+    $ok = close($fh) && $ok;
+    return if $ok && rename($tmp, $path);
+    my $e = $!;
+    unlink $tmp;
+    die "Can't write $path: $e\n";
+}
+# The same for text in the cluster's own folder.
+sub write_pve {
+    my ($path, $text) = @_;
+    my $tmp = "$path.tmp.$NODE";
+    open(my $fh, '>', $tmp) or die "Can't write $path: $!\n";
+    chmod 0600, $tmp if $path =~ m{/priv/};
+    my $ok = print $fh $text;
+    $ok = close($fh) && $ok;
+    return if $ok && rename($tmp, $path);
+    my $e = $!;
+    unlink $tmp;
+    die "Can't write $path: $e\n";
+}
+sub lines_of { my @c = @_; my $t = output(@c) // return (); return grep { /\S/ } split /\n/, $t; }
+sub json_of { my $t = output(@_) // return undef; return eval { JSON::PP->new->utf8->allow_nonref->decode($t) }; }
+sub check_node { die "That isn't a node's name.\n" if !is_node($_[0]); return $_[0]; }
+sub check_address { die "That isn't an address.\n" if ($_[0] // '') !~ /\A[A-Za-z0-9][A-Za-z0-9.:-]{0,252}\z/; return $_[0]; }
+
+# The nodes in the cluster's settings, whether they are there or not: name => { links, votes }.
+sub corosync_nodes {
+    my $t = slurp("$PVE/corosync.conf") // return {};
+    my %n;
+    while ($t =~ /^\s*node\s*\{([^{}]*)\}/mg) {
+        my %x = $1 =~ /^\s*(\w+)\s*:\s*(\S+)\s*$/mg;
+        my $name = $x{name} // next;
+        $n{$name} = { votes => $x{quorum_votes} // 1, id => $x{nodeid}, links => { map { /\Aring(\d)_addr\z/ ? ($1 => $x{$_}) : () } keys %x } };
+    }
+    return \%n;
+}
+sub address_of { my ($n) = @_; my $m = read_json("$PVE/.members") // {}; return $m->{nodelist} && $m->{nodelist}{$n} ? $m->{nodelist}{$n}{ip} : undef; }
+
+# Network ports with their own address, which a bond hides: name => MAC.
+sub ports {
+    my %p;
+    for my $d (glob "$NET/*") {
+        next if !-e "$d/device";
+        my $mac = slurp("$d/bonding_slave/perm_hwaddr") // slurp("$d/address") // next;
+        $mac =~ s/\s+//g;
+        $p{ ($d =~ m{([^/]+)\z})[0] } = lc $mac if $mac ne '';
+    }
+    return \%p;
+}
+
+# ---- Which disks the system is on. A reinstall erases those and nothing else.
+
+sub disks_under { my %d; for my $dev (@_) { for (lines_of($BIN{lsblk}, '-nsro', 'NAME,TYPE', $dev)) { $d{$1} = 1 if /\A(\S+) disk\s*\z/; } } return keys %d; }
+sub vg_devices { my ($vg) = @_; return map { /\A\s*(\S+)\s+(\S+)/ && $2 eq $vg ? $1 : () } lines_of($BIN{pvs}, '--noheadings', '-o', 'pv_name,vg_name'); }
+sub pool_devices { my ($p) = @_; $p =~ s{/.*}{}; return map { m{\A\s+(/dev/\S+)} ? $1 : () } lines_of($BIN{zpool}, 'list', '-vHPL', $p); }
+sub path_disks {
+    my ($path) = @_;
+    my ($src, $type) = split ' ', output($BIN{findmnt}, '-nro', 'SOURCE,FSTYPE', '-T', $path) // '';
+    return () if !defined $src;
+    $src =~ s/\[.*//;    # a btrfs subvolume
+    return disks_under(($type // '') eq 'zfs' ? pool_devices($src) : $src);
+}
+sub storage_disks {
+    my ($s) = @_;
+    return path_disks($s->{path}) if $s->{path};
+    return disks_under(vg_devices($s->{vgname})) if $s->{vgname};
+    return disks_under(pool_devices($s->{pool})) if ($s->{type} // '') eq 'zfspool' && $s->{pool};
+    return ();
+}
+
+# A guest's settings file on any node, and the storages and paths its disks are on.
+sub guest_files {
+    my ($n) = @_;
+    my @g;
+    for my $f (glob "$PVE/nodes/$n/qemu-server/*.conf $PVE/nodes/$n/lxc/*.conf") {
+        my ($kind, $id) = $f =~ m{/(qemu-server|lxc)/(\d+)\.conf\z} or next;
+        my $t = slurp($f) // next;
+        my ($name) = $t =~ /^(?:name|hostname):\s*(\S+)/m;
+        my (%st, $path, $cd);
+        while ($t =~ /^(?:(?:ide|sata|scsi|virtio|efidisk|tpmstate|unused|mp)\d+|rootfs|vmstate):\s*(\S+)/mg) {
+            my $v = $1;
+            next if $v =~ /\A(?:none|cdrom)\b/;
+            $v =~ s/\A(?:file|volume)=//;
+            if ($v =~ m{\A/}) { $path = 1; next; }
+            my ($s) = $v =~ /\A([^:,]+):/ or next;
+            if ($v =~ /\bmedia=cdrom\b/ && $v !~ /cloudinit/) { $cd->{$s} = 1; next; }
+            $st{$s} = 1;
+        }
+        push @g, { vmid => $id + 0, type => $kind eq 'lxc' ? 'lxc' : 'qemu', name => $name // "$id", file => $f, stores => [sort keys %st], path => $path ? 1 : 0, cd => [sort keys %{ $cd // {} }], template => $t =~ /^template:\s*1/m ? 1 : 0 };
+    }
+    return sort { $a->{vmid} <=> $b->{vmid} } @g;
+}
+
+# ---- Saving
+
+sub want_paths {
+    my ($list) = @_;
+    my @p = ref $list eq 'ARRAY' ? @$list : ();
+    die "At most 40 extra files or folders.\n" if @p > 40;
+    for (@p) {
+        s{(?<=.)/+\z}{};
+        die "Not a full path: $_\n" if ref $_ || !m{\A/[^\0-\x1f]{1,400}\z} || m{(?:\A|/)\.\.(?:/|\z)};
+        die "$_ can't be saved this way.\n" if m{\A/(?:proc|sys|dev|run|etc/pve|var/lib/vz)(?:/|\z)} || $_ eq '/';
+    }
+    return @p;
+}
+sub files_in {
+    my ($path) = @_;
+    return -l $path ? () : -f _ ? ($path) : () if !-d $path || -l $path;
+    require File::Find;
+    my @f;
+    File::Find::find({ no_chdir => 1, wanted => sub { push @f, $_ if !-l $_ && -f _; } }, $path);
+    return sort @f;
+}
+
+sub ceph_facts {
+    return undef if !-e "$PVE/ceph.conf" || !-e $BIN{ceph};
+    my ($ver) = (output($BIN{ceph}, '--version') // '') =~ /\bversion \S+(?: \([0-9a-f]+\))? (\w+)/;
+    my @svc;
+    for my $k (qw(mon mgr mds)) { push @svc, map { m{/ceph-([A-Za-z0-9._-]+)\z} ? [$k, $1] : () } glob "$ROOT/var/lib/ceph/$k/ceph-*"; }
+    my $src = join '', map { slurp($_) // '' } grep { /ceph/ } glob "$ROOT/etc/apt/sources.list.d/*";
+    my ($repo) = $src =~ /^Components:\s*(\S+)/m ? $1 : $src =~ m{^deb .*ceph-\w+\S*\s+\S+\s+([a-z-]+)}m ? $1 : 'no-subscription';
+    my %disk;
+    my $l = json_of($BIN{ceph_volume}, 'lvm', 'list', '--format', 'json') // {};
+    for my $id (keys %$l) { $disk{$_}{$id} = 1 for disks_under(map { @{ $_->{devices} // [] } } @{ $l->{$id} }); }
+    return { osds => [sort { $a <=> $b } osds()], version => $ver, services => \@svc, repo => $repo =~ /\A(?:enterprise|no-subscription|test)\z/ ? $repo : 'no-subscription', disks => { map { $_ => [sort { $a <=> $b } keys %{ $disk{$_} }] } keys %disk } };
+}
+
+sub node_save {
+    my ($p) = @_;
+    need_root("Saving a node's settings");
+    my @extra = want_paths($p->{extra});
+    my $run = run_of($NODE);
+    # What a new installation has isn't worth keeping, and would replace what is.
+    die "$NODE was installed again, and its settings aren't back yet. Put them back first, or the saved ones would be lost.\n" if $run && !$run->{clean} && $run->{done}{joined} && !$run->{done}{settings} && saved_of($NODE);
+    my (%files, @left);
+    my $size = 0;
+    my $add = sub {
+        my ($path, $group, $name) = @_;
+        $name //= substr($path, length $ROOT);
+        return if $files{$name};
+        my @st = stat($path) or return;
+        if ($st[7] > $FILE_MAX) { push @left, "$name is too big"; return; }
+        if ($size + $st[7] > $SAVE_MAX) { push @left, "$name: no more room"; return; }
+        my $data = slurp($path) // do { push @left, "$name can't be read"; return; };
+        $size += length $data;
+        $files{$name} = { group => $group, mode => $st[2] & 07777, uid => $st[4], gid => $st[5], data => encode_base64($data, '') };
+    };
+    for my $g (@SAVED) {
+        my ($group, @globs) = @$g;
+        for my $path (map { glob "$ROOT$_" } @globs) { $add->($path, $group) if -f $path && !-l $path && $path !~ /\.(?:dpkg-\w+|easyvisor-new|new)\z/; }
+    }
+    # Easyvisor's own package can't be fetched with apt. Its services come back as if made by hand, which its next
+    # installation replaces with its own.
+    for my $u (qw(easyvisor-runner.service easyvisor-web.service)) { my ($path) = grep { -f $_ } map { "$ROOT$_/systemd/system/$u" } qw(/usr/lib /lib); $add->($path, 'own', "/etc/systemd/system/$u") if $path; }
+    for my $e (@extra) {
+        my @f = files_in("$ROOT$e");
+        push @left, "$e isn't there" if !@f;
+        if (@f > 300) { push @left, "$e has more than 300 files"; next; }
+        $add->($_, 'own') for @f;
+    }
+
+    my $me = corosync_nodes()->{$NODE};
+    my %sys = map { $_ => 1 } path_disks('/'), (-d '/boot/efi' ? path_disks('/boot/efi') : ());
+    my %store = map { $_->{storage} => $_ } @{ pve_get('/storage') };
+    my %lost;    # storages on the disks that a reinstall erases
+    for my $s (values %store) { next if $s->{shared}; $lost{ $s->{storage} } = 1 if grep { $sys{$_} } storage_disks($s); }
+    my $ceph = ceph_facts();
+    # Emptying the node removes its Ceph services. Saving again after that must still know them.
+    my $old = $run ? saved_of($NODE) : undef;
+    if ($ceph && $old && $old->{ceph} && $old->{at} >= $run->{started}) {
+        my %have = map { ("@$_" => 1) } @{ $ceph->{services} };
+        push @{ $ceph->{services} }, grep { !$have{"@$_"} } @{ $old->{ceph}{services} };
+        my %is = map { $_ => 1 } @{ $ceph->{osds} }, @{ $old->{ceph}{osds} };
+        $ceph->{osds} = [sort { $a <=> $b } keys %is];
+    }
+    my @pools;
+    for (lines_of($BIN{zpool}, 'list', '-Ho', 'name,guid')) { my ($n, $guid) = split; push @pools, { name => $n, guid => $guid } if !grep { $sys{$_} } disks_under(pool_devices($n)); }
+    my %holds;
+    for my $s (values %store) { next if $s->{shared}; $holds{$_}{"storage $s->{storage}"} = 1 for storage_disks($s); }
+    if ($ceph) { for my $d (keys %{ $ceph->{disks} }) { $holds{$d}{"osd.$_"} = 1 for @{ $ceph->{disks}{$d} }; } }
+    my @disks = map { { name => $_->{name}, size => $_->{size}, model => $_->{model}, serial => $_->{serial}, system => $sys{ $_->{name} } ? 1 : 0, holds => [sort keys %{ $holds{ $_->{name} } // {} }] } }
+        grep { ($_->{type} // '') eq 'disk' && $_->{name} !~ /\A(?:zd|rbd|loop|nbd|ram)/ } @{ (json_of($BIN{lsblk}, '-dbJo', 'NAME,SIZE,MODEL,SERIAL,TYPE') // {})->{blockdevices} // [] };
+
+    my %shadow = map { my @x = split /:/; ($x[0] => $x[1]) } split /\n/, slurp("$ROOT/etc/shadow") // '';
+    my %in;
+    for (split /\n/, slurp("$ROOT/etc/group") // '') { my ($g, undef, undef, $m) = split /:/; $in{$_}{$g} = 1 for split /,/, $m // ''; }
+    my @users = map { my @x = split /:/, $_, -1; @x > 6 && $x[2] >= 1000 && $x[2] < 60000 ? { name => $x[0], uid => $x[2] + 0, about => $x[4], home => $x[5], shell => $x[6], hash => $shadow{ $x[0] } // '!', groups => [sort keys %{ $in{ $x[0] } // {} }] } : () } split /\n/, slurp("$ROOT/etc/passwd") // '';
+    my %units = map { m{/([^/]+)\z}; my $u = $1; $u => (output($BIN{systemctl}, 'is-enabled', $u) // '') =~ /\Aenabled/ ? 1 : 0 } grep { m{\A/etc/systemd/system/} } keys %files;
+    my $uuid = slurp($PRODUCT) // ''; $uuid =~ s/\s+//g;
+    my $r = {
+        v => 1, node => $NODE, at => time, pve => pve_version(), codename => codename(), product => $uuid, ip => address_of($NODE), links => $me ? $me->{links} : {}, votes => $me ? $me->{votes} : 1,
+        ports => ports(), extra => \@extra, files => \%files, left => \@left, packages => [lines_of($BIN{apt_mark}, 'showmanual')], units => \%units, users => \@users, pools => \@pools, disks => \@disks, ceph => $ceph,
+        kernel => [kernel_options(slurp($CMDLINE) // '')], subscribed => (output($BIN{pvesubscription}, 'get') // '') =~ /^\s*status:\s*active/im ? 1 : 0,
+        guests => [map { my $g = $_; { vmid => $g->{vmid}, type => $g->{type}, name => $g->{name}, lost => [grep { $lost{$_} } @{ $g->{stores} }] } } guest_files($NODE)],
+        lost => [sort keys %lost],
+    };
+    # Folders that were packed onto a storage stay listed. Packing them again replaces them.
+    if (my $was = saved_of($NODE)) { $r->{big} = $was->{big} if $was->{big}; }
+    keep_json("node-$NODE", $r);
+    note("saved this node's settings for a rebuild");
+    return about_saved($r);
+}
+sub pve_version { my ($v) = (output($BIN{pveversion}) // '') =~ m{\Apve-manager/([\d.]+)}; return $v; }
+sub codename { my ($c) = (slurp("$ROOT/etc/os-release") // '') =~ /^VERSION_CODENAME=(\w+)/m; return $c; }
+# The options someone added to the kernel's command line. The rest belongs to the installation: its disk, and
+# what Proxmox's installer copies from its own start into /etc/default/grub.d/installer.cfg.
+sub kernel_options { return grep { !/\A(?:BOOT_IMAGE|initrd|root|rootflags|boot|resume|ramdisk_size|splash)=/ && !/\A(?:ro|rw|quiet|splash|vmlinuz|linux26|vga=\d+|video=vesafb:ywrap,mtrr)\z/ } split ' ', $_[0]; }
+
+# What Proxmox's installer asks for, from the saved files. So it is there for settings saved by an older agent too.
+sub installer_facts {
+    my ($r) = @_;
+    my $f = $r->{files} // {};
+    my $text = sub { my $x = $f->{ $_[0] }; return $x ? decode_base64($x->{data}) : ''; };
+    my %i;
+    my $ip = $r->{ip} // '';
+    my ($at, %if);    # the settings of each "iface" part
+    for my $line (map { split /\n/, $text->($_) } grep { m{\A/etc/network/interfaces(?:\.d/|\z)} } sort keys %$f) {
+        if ($line =~ /^\s*iface\s+(\S+)\s+(\S+)/) { $at = "$1 $2"; $if{$at}{name} = $1; }
+        elsif ($line =~ /^\s*(?:auto|allow-\S+|source\S*|mapping)\b/) { undef $at; }
+        elsif ($at && $line =~ /^\s*([\w-]+)\s+(.*?)\s*\z/) { $if{$at}{$1} //= $2; }
+    }
+    for my $s (map { $if{$_} } sort keys %if) {
+        my ($a, $bits) = split m{/}, $s->{address} // '';
+        next if $ip eq '' || lc($a // '') ne lc $ip;
+        my $mask = $s->{netmask} // '';
+        $bits //= $mask =~ /\A\d+\z/ ? $mask : $mask =~ /\A\d+(?:\.\d+){3}\z/ ? unpack('%32b*', pack 'C4', split /\./, $mask) : undef;
+        $i{prefix} = $bits + 0 if ($bits // '') =~ /\A\d{1,3}\z/;
+        $i{gateway} = $s->{gateway} if ($s->{gateway} // '') =~ /\A[0-9A-Fa-f:.]+\z/;
+    }
+    my $resolv = $text->('/etc/resolv.conf');
+    $i{dns} = $1 if $resolv =~ /^\s*nameserver\s+([0-9A-Fa-f:.]+)/m;
+    ($i{domain}) = $text->('/etc/hosts') =~ /^[^#\n]*\s\Q$r->{node}\E\.([A-Za-z0-9][A-Za-z0-9.-]*)/m;
+    $i{domain} //= $1 if $resolv =~ /^\s*(?:search|domain)\s+([A-Za-z0-9][A-Za-z0-9.-]*)/m;
+    delete $i{domain} if !defined $i{domain};
+    return \%i;
+}
+
+# What was saved, without the files themselves and without passwords.
+sub about_saved {
+    my ($r) = @_;
+    my %n;
+    push @{ $n{ $r->{files}{$_}{group} } }, $_ for sort keys %{ $r->{files} };
+    my %x = map { $_ => $r->{$_} } qw(big node at pve codename ip links extra left pools disks ceph kernel subscribed guests lost);
+    # Settings saved by an older agent can still have the installer's own options.
+    $x{kernel} = [kernel_options(join ' ', @{ $r->{kernel} // [] })];
+    return { %x, install => installer_facts($r), files => \%n, packages => scalar @{ $r->{packages} }, users => [map { $_->{name} } @{ $r->{users} }] };
+}
+
+# Every node with something saved or under way, and what is left of nodes that are gone.
+sub node_saved {
+    need_root("Reading a node's saved settings");
+    my (%s, %r);
+    for (glob keep_dir() . '/*.json') { m{/(node|run)-(.+)\.json\z} && is_node($2) or next; my $d = read_json($_) or next; if ($1 eq 'node') { $s{$2} = about_saved($d); } else { $r{$2} = $d; } }
+    my $c = corosync_nodes();
+    my %left;
+    for my $d (glob "$PVE/nodes/*") {
+        my ($n) = $d =~ m{([^/]+)\z};
+        next if !%$c || $c->{$n} || $n eq $NODE;
+        $left{$n} = [map { { vmid => $_->{vmid}, type => $_->{type}, name => $_->{name} } } guest_files($n)];
+    }
+    return { now => time, saved => \%s, runs => \%r, left => \%left };
+}
+
+# Note how far removing or rebuilding a node is.
+sub node_mark {
+    my ($p) = @_;
+    need_root('Rebuilding a node');
+    my $n = check_node($p->{node});
+    my $what = $p->{what} // '';
+    if ($what eq 'forget') { unlink keep_dir() . "/run-$n.json"; return {}; }
+    my $r = run_of($n);
+    if ($what eq 'start') {
+        my $c = corosync_nodes()->{$n};
+        my $s = saved_of($n);
+        $r = { node => $n, started => time, done => {}, links => $c ? $c->{links} : $s ? $s->{links} : {}, votes => $c ? $c->{votes} : 1, ip => address_of($n) // ($s ? $s->{ip} : undef),
+            guests => [map { { vmid => $_->{vmid}, type => $_->{type}, name => $_->{name} } } guest_files($n)] };
+        # Clean: nothing of the old settings comes back, so they needn't be saved. What Ceph ran there comes from the page.
+        $r->{clean} = 1 if $p->{clean};
+        $r->{ceph} = want_ceph($p->{ceph}) if ref $p->{ceph} eq 'HASH';
+    } elsif ($what eq 'plan') {
+        die "Nothing was started for $n.\n" if !$r;
+        my ($by, $plan) = ($p->{by} // '', $p->{plan});
+        die "That isn't a plan.\n" if ref $plan ne 'HASH' || $by !~ /\A[a-z0-9]{6,40}\z/ || length $json->encode($plan) > 40000;
+        # One browser at a time works through it. Another one has to say that it takes over.
+        my $was = $r->{plan};
+        die "Another window goes on with this now.\n" if $was && $was->{on} && ($was->{by} // '') ne $by && !$p->{take};
+        $r->{plan} = { %$plan, by => $by, at => time };
+    } else {
+        die "Nothing was started for $n.\n" if !$r;
+        die "That isn't a step.\n" if $what !~ /\A(?:removed|joined|guests|ceph|osds|short|move|noupdate)\z/;
+        if ($what eq 'move') { delete $r->{done}{short}; } else { $r->{done}{$what} = time; }
+    }
+    keep_json("run-$n", $r);
+    return $r;
+}
+
+sub want_ceph {
+    my ($c) = @_;
+    my @osds = grep { !ref && /\A\d{1,6}\z/ } @{ ref $c->{osds} eq 'ARRAY' ? $c->{osds} : [] };
+    my @svc = grep { ref eq 'ARRAY' && ($_->[0] // '') =~ /\A(?:mon|mgr|mds)\z/ && ($_->[1] // '') =~ /\A[A-Za-z0-9][A-Za-z0-9_-]{0,199}\z/ } @{ ref $c->{services} eq 'ARRAY' ? $c->{services} : [] };
+    return undef if !@osds && !@svc;
+    my $here = ceph_facts() // {};    # every node of a cluster should run the same version
+    return { osds => [map { $_ + 0 } @osds], services => [map { [$_->[0], $_->[1]] } @svc], version => $here->{version}, repo => $here->{repo} // 'no-subscription' };
+}
+
+# ---- What else a person may want to keep, and folders too big for the settings
+
+# Folders whose files are saved anyway, belong to the installation, or are kept by the cluster itself.
+my $NOT_FOUND = qr{\A/etc/(?:pve|ssh|ssl|lvm|network|apt|cron\.d|alternatives|systemd|kernel|grub\.d|default|initramfs-tools|zfs|corosync|ceph|postfix|chrony|modprobe\.d|modules-load\.d|sysctl\.d|udev|sudoers\.d|console-setup)(?:/|\z)};
+
+# How much is in a file or folder, on the same file system. Stops at $until, and says so.
+sub weigh {
+    my ($path, $until) = @_;
+    my @st = lstat($path) or return undef;
+    return { files => 1, bytes => $st[7], dir => 0 } if !-d _;
+    my %r = (files => 0, bytes => 0, dir => 1);
+    my @todo = ($path);
+    while (defined(my $d = shift @todo)) {
+        if (time > $until) { $r{more} = 1; last; }
+        opendir(my $h, $d) or next;
+        for my $e (readdir $h) {
+            next if $e eq '.' || $e eq '..';
+            my @s = lstat("$d/$e") or next;
+            if (-d _) { push @todo, "$d/$e" if $s[0] == $st[0]; } elsif (-f _) { $r{files}++; $r{bytes} += $s[7]; }
+        }
+    }
+    return \%r;
+}
+
+# Look for things that someone made or changed and that a new installation would erase. With `path`: what is in that folder.
+sub node_find {
+    my ($p) = @_;
+    need_root('Looking through a node');
+    my $until = time + 20;
+    if (defined $p->{weigh}) {
+        my ($path) = want_paths([$p->{weigh}]);
+        return { path => $path, %{ weigh("$ROOT$path", $until) // die "$path isn't on $NODE.\n" } };
+    }
+    if (defined $p->{path}) {
+        my $path = $p->{path};
+        ($path) = want_paths([$path]) if ref $path || $path !~ m{\A/+\z};
+        $path = '' if $path =~ m{\A/+\z};
+        opendir(my $h, "$ROOT$path/") or die "There is no folder $path on $NODE.\n";
+        my @l;
+        for my $e (sort readdir $h) {
+            next if $e eq '.' || $e eq '..' || $e =~ /[\0-\x1f]/ || ($path eq '' && $e =~ /\A(?:proc|sys|dev|run|lost\+found)\z/);
+            my @s = lstat("$ROOT$path/$e") or next;
+            next if -l _ || !(-d _ || -f _);
+            push @l, { path => "$path/$e", dir => -d _ ? 1 : 0, bytes => -d _ ? undef : $s[7] };
+        }
+        my $more = @l > 400;
+        return { path => $path eq '' ? '/' : $path, list => [@l[0 .. ($more ? 399 : $#l)]], more => $more ? 1 : 0 };
+    }
+    my @found;
+    my $add = sub { my ($path, %x) = @_; my $w = weigh("$ROOT$path", $until) or return; push @found, { path => $path, %$w, %x } if $w->{files}; };
+    # settings that came with a package and were changed since
+    require Digest::MD5;
+    my (%pkg, $name);
+    for my $l (lines_of($BIN{dpkg_query}, '-W', '-f', 'P ${Package}\n${Conffiles}\n')) {
+        if ($l =~ /\AP (\S+)/) { $name = $1; next; }
+        my ($file, $sum) = $l =~ m{\A\s*(/etc/\S+)\s+([0-9a-f]{32})\s*\z} or next;
+        next if $file =~ $NOT_FOUND || $file !~ m{\A(/etc/[^/]+)/} || $pkg{$1};
+        my $dir = $1;
+        next if -l "$ROOT$file" || (-s _ // 0) > 1e6;
+        my $now = slurp("$ROOT$file") // next;
+        $pkg{$dir} = $name if Digest::MD5::md5_hex($now) ne $sum;
+    }
+    $add->($_, package => $pkg{$_}) for sort keys %pkg;
+    # Easyvisor's own web server, which nothing else brings back
+    $add->('/opt/easyvisor', web => 1) if -e "$ROOT/opt/easyvisor/easyvisor-web";
+    # and what no package brought. Proxmox's installer ties the names of the network cards to their addresses in
+    # /usr/local/lib/systemd/network: on another machine that would name the wrong ones.
+    my @st = stat("$ROOT/");
+    for my $g (qw(/opt /srv /root /home /usr/local /var/www /usr/local/lib /usr/local/lib/systemd /usr/local/share)) {
+        opendir(my $h, "$ROOT$g") or next;
+        for my $e (sort grep { !/\A\./ } readdir $h) {
+            my $path = "$g/$e";
+            next if $path =~ m{\A(?:/opt/easyvisor|/usr/local/(?:bin|sbin|lib|share|include|etc|games|src|man|community-scripts)|/usr/local/(?:share/(?:man|ca-certificates|fonts)|lib/python[\d.]+|lib/systemd(?:/network)?)|/root/snap)\z};
+            my @s = lstat("$ROOT$path") or next;
+            next if -l _ || $s[0] != $st[0];    # another file system isn't erased with this one
+            $add->($path);
+        }
+    }
+    return { found => \@found, file => $FILE_MAX, all => $SAVE_MAX };
+}
+
+sub quoted { my ($x) = @_; $x =~ s/'/'\\''/g; return "'$x'"; }
+# Run something as root on another node of the cluster, with the keys that Proxmox keeps for that.
+sub member_cmd {
+    my ($n, $do) = @_;
+    my $ip = address_of($n) // die "$n has no address in the cluster.\n";
+    my $known = "$PVE/nodes/$n/ssh_known_hosts";
+    return ($BIN{ssh}, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'LogLevel=ERROR', '-o', "HostKeyAlias=$n", (-e $known ? ('-o', "UserKnownHostsFile=$known", '-o', 'GlobalKnownHostsFile=none') : ()), "root\@$ip", $do);
+}
+
+# The folder that packed files go to: on a storage, of this node or of another one.
+sub pack_dir {
+    my ($store, $wait) = @_;
+    my ($s) = grep { $_->{storage} eq ($store // '') } @{ pve_get('/storage') } or die "There is no storage $store.\n";
+    my $net = ($s->{type} // '') =~ /\A(?:nfs|cifs|cephfs)\z/;
+    my $path = $s->{path} // ($net ? "/mnt/pve/$store" : die "Storage $store can't hold files.\n");
+    die "Storage $store has no usable folder.\n" if $path !~ m{\A/[^\0-\x1f']+\z};
+    my $until = time + ($wait // 0);
+    # A network storage that isn't mounted is an empty folder on the system disk.
+    my $mounted = sub { my ($at) = split ' ', output($BIN{findmnt}, '-nro', 'TARGET', '-T', $path) // ''; return ($at // '') eq $path; };
+    while ($net && !$mounted->()) { die "Storage $store isn't mounted on $NODE.\n" if time >= $until; sleep_s($POLL); }
+    return "$path/easyvisor";
+}
+sub want_big {
+    my ($l) = @_;
+    my @l = ref $l eq 'ARRAY' ? @$l : ();
+    die "At most 20 big folders.\n" if @l > 20;
+    return map {
+        my ($path) = want_paths([$_->{path}]);
+        die "That isn't a storage.\n" if ($_->{store} // '') !~ /\A[A-Za-z][A-Za-z0-9._-]*\z/;
+        { path => $path, store => $_->{store}, ($_->{node} // '') ne '' ? (node => check_node($_->{node})) : () };
+    } @l;
+}
+# Pack big folders of this node onto a storage. What is packed, and where, is noted with its settings.
+sub node_pack {
+    my ($p) = @_;
+    need_root('Saving folders');
+    my @big = want_big($p->{big}) or die "Nothing to save.\n";
+    die "Save the settings of $NODE first.\n" if !saved_of($NODE);
+    return { upid => background('evpack', { big => \@big }) };
+}
+sub do_pack {
+    my ($job) = @_;
+    my @done;
+    for my $b (want_big($job->{big})) {
+        die "$b->{path} isn't there.\n" if !-e "$ROOT$b->{path}";
+        my $away = defined $b->{node} && $b->{node} ne $NODE;
+        my $dir = pack_dir($b->{store});
+        require Digest::SHA;
+        (my $name = $b->{path}) =~ s/[^A-Za-z0-9.-]+/_/g;
+        my $file = "$NODE" . substr($name, 0, 60) . '-' . substr(Digest::SHA::sha1_hex($b->{path}), 0, 8) . '.tar.gz';
+        print "$b->{path} to $b->{store}", ($away ? " on $b->{node}" : ''), "\n";
+        # Nobody but root may read it, because it can hold passwords.
+        my $put = 'umask 077; mkdir -p ' . quoted($dir) . ' && cat > ' . quoted("$dir/$file.part") . ' && mv -f ' . quoted("$dir/$file.part") . ' ' . quoted("$dir/$file");
+        my @to = $away ? member_cmd($b->{node}, $put) : ('/bin/sh', '-c', $put);
+        my $tar = join ' ', map { quoted($_) } $BIN{tar}, '-C', "$ROOT/", '--one-file-system', '--warning=no-file-changed', '-czf', '-', '--', substr($b->{path}, 1);
+        # tar ends with 1 when a file changed while it was read, which is no failure
+        my ($code) = run_shown($BIN{bash}, '-c', 'set -o pipefail; { ' . $tar . '; x=$?; [ $x -le 1 ]; } | "$@"', 'pack', @to);
+        if ($code) { eval { run_child($away ? member_cmd($b->{node}, 'rm -f ' . quoted("$dir/$file.part")) : ('/bin/rm', '-f', "$dir/$file.part")) }; die "$b->{path} wasn't saved (exit code $code). The lines above say why.\n"; }
+        push @done, { %$b, file => $file, at => time, %{ weigh("$ROOT$b->{path}", time + 20) // {} } };
+        my $s = saved_of($NODE) // die "The saved settings of $NODE are gone.\n";
+        my %new = map { $_->{path} => 1 } @done;
+        $s->{big} = [(grep { !$new{ $_->{path} } } @{ $s->{big} // [] }), @done];
+        keep_json("node-$NODE", $s);
+    }
+    note('saved for a rebuild: ' . join(', ', map { $_->{path} } @done));
+}
+sub unpack_big {
+    my ($s) = @_;
+    my @bad;
+    for my $b (@{ $s->{big} // [] }) {
+        print "  $b->{path} from $b->{store}\n";
+        my $ok = eval {
+            my $file = pack_dir($b->{store}, 60) . "/$b->{file}";
+            my $away = defined $b->{node} && $b->{node} ne $NODE;
+            my @from = $away ? member_cmd($b->{node}, 'cat ' . quoted($file)) : ('/bin/cat', $file);
+            my $tar = join ' ', map { quoted($_) } $BIN{tar}, '-C', "$ROOT/", '-xpzf', '-';
+            my ($code) = run_shown($BIN{bash}, '-c', 'set -o pipefail; "$@" | ' . $tar, 'unpack', @from);
+            die "exit code $code\n" if $code;
+            1;
+        };
+        if (!$ok) { chomp(my $why = $@); push @bad, "$b->{path}: $why"; }
+    }
+    # its service files came back with the settings, but there was nothing to start yet
+    if (grep { $_->{path} eq '/opt/easyvisor' } @{ $s->{big} // [] }) {
+        # From its package: that makes itself again from this folder, without a network. Only then does the web server
+        # restart after an update of Proxmox. When it can't, the services that came back still work.
+        my ($again, $code) = "$ROOT/opt/easyvisor/package/reinstall.sh";
+        if (-f $again) {
+            local $ENV{DEBIAN_FRONTEND} = 'noninteractive';
+            ($code) = run_shown('/bin/sh', $again);
+            push @bad, "Easyvisor's web server runs, but its package couldn't be installed again. Install it by hand" if $code;
+        }
+        my @u = defined $code && !$code ? () : grep { $s->{units}{$_} } qw(easyvisor-runner.service easyvisor-web.service);
+        if (@u && -e "$ROOT/opt/easyvisor/easyvisor-web") { my ($c) = run_child($BIN{systemctl}, 'restart', @u); push @bad, "Easyvisor's web server doesn't start" if $c; }
+    }
+    die join('. ', @bad) . "\n" if @bad;
+    return '';
+}
+
+# ---- A vote from a computer outside the cluster (a QDevice), while a node is away
+
+sub qdevice_host { my ($h) = (slurp("$PVE/corosync.conf") // '') =~ /^\s*device\s*\{.*?^\s*host\s*:\s*(\S+)/ms; return $h; }
+sub node_vote {
+    my ($p) = @_;
+    need_root('Setting up a QDevice');
+    my $m = members();
+    die "The cluster has no quorum.\n" if !$m || !$m->{quorate};
+    my @off = grep { !$m->{online}{$_} } sort keys %{ corosync_nodes() };
+    die 'Every node has to be on for this: ' . join(', ', @off) . (@off == 1 ? ' is' : ' are') . " off.\n" if @off;
+    my $has = qdevice_host();
+    if ($p->{remove}) { return {} if !defined $has; return { upid => background('evvote', { remove => 1 }) }; }
+    die "There is a QDevice already ($has).\n" if defined $has;
+    die "With an odd number of nodes this helps nobody.\n" if keys(%{ corosync_nodes() }) % 2;
+    my $job = { address => check_address($p->{address}), key => $p->{key}, password => $p->{password} };
+    die "That isn't a machine's key.\n" if ($job->{key} // '') !~ m{\A(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-[a-z0-9-]+) [A-Za-z0-9+/=]+\z};
+    die "The password is missing.\n" if !defined $job->{password} || ref $job->{password} || $job->{password} eq '' || $job->{password} =~ /[\0\n]/;
+    return { upid => background('evvote', $job) };
+}
+sub do_vote {
+    my ($job) = @_;
+    my $known = "$ROOT/root/.ssh/known_hosts";
+    my ($type, $mine) = split ' ', slurp("$ROOT/root/.ssh/id_rsa.pub") // die "This node has no SSH key of its own.\n";
+    if ($job->{remove}) {
+        my $host = qdevice_host() // return;
+        my ($code) = run_shown($BIN{pvecm}, 'qdevice', 'remove');
+        die "Proxmox couldn't remove the QDevice (exit code $code). The lines above say why.\n" if $code;
+        # This node's key isn't needed there any more. When the computer is off, it stays.
+        my ($left) = run_child($BIN{ssh}, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', "UserKnownHostsFile=$known", "root\@$host", "sed -i '\\|$mine|d' ~/.ssh/authorized_keys");
+        print "The key of $NODE is still in /root/.ssh/authorized_keys on $host\n" if $left;
+        note("removed the QDevice $host");
+        return;
+    }
+    my $a = $job->{address};
+    print "Connecting to $a\n";
+    my ($code, $out) = on_new($job, '', "command -v corosync-qnetd >/dev/null || exit 77; umask 077; mkdir -p ~/.ssh; grep -qF '$mine' ~/.ssh/authorized_keys 2>/dev/null || echo '$type $mine root\@$NODE' >> ~/.ssh/authorized_keys");
+    die "corosync-qnetd isn't installed on $a. Run this on it, then try again: apt install corosync-qnetd\n" if $code == 77;
+    if ($code) { die $out =~ /Permission denied/ ? "$a refused that password for root. Its SSH has to allow root to sign in with a password (PermitRootLogin yes) while this is set up.\n" : "Can't work on $a: " . last_line($out) . "\n"; }
+    # Proxmox's command signs in without asking anything, so the key that was shown has to be known.
+    spew($known, join('', grep { index($_, "$a ") != 0 } split /^/, slurp($known) // '') . "$a $job->{key}\n", 0600);
+    my $apt = 'DEBIAN_FRONTEND=noninteractive ' . $BIN{apt} . ' install -y -o DPkg::Lock::Timeout=600 corosync-qdevice';
+    for my $n (sort keys %{ corosync_nodes() }) {
+        print "corosync-qdevice on $n\n";
+        my ($c) = run_shown($n eq $NODE ? ('/bin/sh', '-c', $apt) : member_cmd($n, $apt));
+        die "corosync-qdevice couldn't be installed on $n (exit code $c).\n" if $c;
+    }
+    ($code) = run_shown($BIN{pvecm}, 'qdevice', 'setup', $a);
+    die "Proxmox couldn't connect $a (exit code $code). The lines above say why.\n" if $code;
+    note("connected the QDevice $a");
+    print "$a votes now\n";
+}
+
+# ---- A node that is off: what it can't do itself any more
+
+sub need_off {
+    my ($n) = @_;
+    my $m = members() or die "This node can't read $PVE.\n";
+    die "The cluster has no quorum.\n" if !$m->{quorate};
+    die "$n is online.\n" if $m->{online}{$n} || $n eq $NODE;
+}
+
+# Give guests of a node that is off to another one. Only their settings move, so their disks have to be shared.
+sub node_take {
+    my ($p) = @_;
+    need_root('Taking over guests');
+    my ($n, $to) = (check_node($p->{node}), check_node($p->{to}));
+    need_off($n);
+    my $m = members();
+    die "$to isn't online.\n" if !$m->{online}{$to};
+    my %want = map { ($_ // '') =~ /\A[1-9]\d{2,8}\z/ ? ($_ => 1) : die "That isn't a guest ID.\n" } @{ ref $p->{vmids} eq 'ARRAY' ? $p->{vmids} : [] };
+    my %ha = map { $_->{sid} => 1 } @{ pve_get('/cluster/ha/resources') };
+    my (@took, @not);
+    for my $g (grep { $want{ $_->{vmid} } } guest_files($n)) {
+        my $why = $ha{ sid_of($g) } ? 'HA moves it by itself' : why_not_shared($g);
+        if ($why eq '') {
+            (my $new = $g->{file}) =~ s{\Q/nodes/$n/\E}{/nodes/$to/};
+            $why = -e $new ? "$to has a guest with that ID" : rename($g->{file}, $new) ? '' : "can't move its settings: $!";
+        }
+        if ($why eq '') { push @took, $g->{vmid}; } else { push @not, "$g->{name} ($g->{vmid}): $why"; }
+    }
+    note("took guests of $n to $to: @took") if @took;
+    return { took => \@took, not => \@not };
+}
+sub why_not_shared {
+    my ($g) = @_;
+    my %shared = map { $_->{storage} => $_->{shared} } @{ pve_get('/storage') };
+    return 'uses a disk or folder of the node directly' if $g->{path};
+    my @l = grep { !$shared{$_} } @{ $g->{stores} };
+    return 'has disks on the node (' . join(', ', @l) . ')' if @l;
+    return 'has a CD of the node in its drive' if grep { !$shared{$_} } @{ $g->{cd} };
+    return '';
+}
+
+# Ceph and a node that goes away, or that came back without its Ceph.
+# out      let Ceph move the data of its OSDs to other nodes, which has to be done before they go
+# in       use them again after all
+# hold     nowhere to move it to, so the disks stay as they are: Ceph waits for them; "release" ends that
+# check    `only`: how much would be lost without its disks. `pause`: how much would stand still, with fewer copies than its pool asks for
+# clear    it is off: forget its monitor, manager and metadata servers, and with `osds` its disks and its place too
+# disks    asked on the node itself: the OSDs whose disks are in it
+# leave    it is back in the cluster, but gets no Ceph: forget all that is left, as in "clear" with `osds`
+# drop     forget only the OSDs named in `ids`, which don't run
+# count    its monitor runs, but was never let in: tell Ceph to count it
+# Before an OSD is forgotten, Ceph has to say that every copy is elsewhere. With `short` (there is no
+# place for them, and the person accepted that) it is enough that no data is lost.
+sub ceph_do { my ($code, $out) = run_child($BIN{ceph}, '--conf', "$PVE/ceph.conf", '--connect-timeout', 20, @_); return ($code, $out); }
+sub ceph_must { my ($code, $out) = ceph_do(@_); die 'Ceph refused: ' . last_line($out) . "\n" if $code; }
+sub ceph_ask { return json_of($BIN{ceph}, '--conf', "$PVE/ceph.conf", '--connect-timeout', 20, @_, '--format', 'json') // die "Ceph doesn't answer.\n"; }
+# The OSDs of a node in Ceph's map: { id => 'up' or 'down' }, or undef when the map doesn't have the node.
+sub ceph_osds_of {
+    my ($n) = @_;
+    my $tree = ceph_ask('osd', 'tree');
+    my %is = map { $_->{id} => $_ } @{ $tree->{nodes} // [] };
+    my ($host) = grep { ($_->{type} // '') eq 'host' && $_->{name} eq $n } values %is;
+    return $host ? { map { $_ => $is{$_}{status} // '' } @{ $host->{children} // [] } } : undef;
+}
+# Take "noout" off a node, if it is set.
+sub no_longer_wait {
+    my ($n) = @_;
+    my $set = (ceph_ask('osd', 'dump')->{crush_node_flags} // {})->{$n} // [];
+    ceph_must('osd', 'unset-group', 'noout', $n) if grep { $_ eq 'noout' } @$set;
+}
+sub osd_names { return join(', ', map { "osd.$_" } @_); }
+
+# The OSDs whose disks are in this machine. LVM knows, also before Ceph is installed.
+sub osds_here { return map { /(?:\A|[\s,])ceph\.osd_id=(\d+)/ ? $1 + 0 : () } lines_of($BIN{lvs}, '--noheadings', '-o', 'lv_tags'); }
+
+sub node_ceph {
+    my ($p) = @_;
+    need_root('Changing Ceph');
+    my ($n, $what) = (check_node($p->{node}), $p->{what} // '');
+    die "That isn't something to do with Ceph.\n" if $what !~ /\A(?:out|in|hold|release|check|clear|leave|drop|disks|count)\z/;
+    if ($what eq 'disks') { die "Only $n itself can tell.\n" if $n ne $NODE; my %d = map { $_ => 1 } osds_here(); return { osds => [map { $_ + 0 } sort { $a <=> $b } keys %d] }; }
+    if ($what eq 'release') { no_longer_wait($n); return {}; }
+    if ($what eq 'count') { count_monitor($n); return {}; }
+    if ($what eq 'clear') { need_off($n); }
+    my $osds = ceph_osds_of($n);
+    my @ids = sort { $a <=> $b } keys %{ $osds // {} };
+    if ($what eq 'out' || $what eq 'in') {
+        die "Ceph has no OSDs of $n.\n" if !@ids;
+        ceph_must('osd', $what, @ids);
+        note(($what eq 'out' ? 'told Ceph to move the data off ' : 'told Ceph to use again ') . osd_names(@ids) . " ($n)");
+        return { did => [] };
+    }
+    if ($what eq 'hold') {
+        ceph_must('osd', 'set-group', 'noout', $n);
+        ceph_must('osd', 'in', @ids) if @ids;
+        return {};
+    }
+    return without_osds(@ids) if $what eq 'check';
+    if ($what eq 'drop') {
+        my %want = map { ($_ => 1) } grep { /\A\d+\z/ } @{ ref $p->{ids} eq 'ARRAY' ? $p->{ids} : [] };
+        die "Those aren't OSDs of $n.\n" if !%want || grep { my $w = $_; !grep { $_ == $w } @ids } keys %want;
+        @ids = grep { $want{$_} } @ids;
+    }
+    my $all = $what eq 'leave' || $p->{osds};
+    if ($all || $what eq 'drop') {
+        my @up = grep { $osds->{$_} ne 'down' } @ids;
+        die 'Still running: ' . osd_names(@up) . "\n" if @up;
+    }
+    my @did;
+    if ($what ne 'drop') {
+        my @mons = @{ ceph_ask('mon', 'dump')->{mons} // [] };
+        my $mon = grep { $_->{name} eq $n } @mons;
+        die "The monitor on $n is the last one.\n" if $mon && @mons < 2;
+        my $conf = slurp("$PVE/ceph.conf") // '';
+        my %key = map { ($_->{entity} // '') => 1 } @{ ceph_ask('auth', 'ls')->{auth_dump} // [] };
+        # A metadata server can have a name of its own. Proxmox writes its node beside it.
+        my @daemons = grep { $key{$_} } "mgr.$n", map { "mds.$_" } mds_of($conf, $n);
+        # After it joined again, a service there is one that someone just made.
+        if ($what eq 'leave') {
+            my $ls = ceph_ask('node', 'ls');
+            my @run = ((grep { $_ eq $n } @{ ceph_ask('quorum_status')->{quorum_names} // [] }) ? 'monitor' : (), @{ ($ls->{mgr} // {})->{$n} // [] } ? 'manager' : (), @{ ($ls->{mds} // {})->{$n} // [] } ? 'metadata server' : ());
+            die "$n runs a Ceph " . join(' and ', @run) . ". Remove it on its Ceph page first.\n" if @run;
+        }
+        need_safe($n, $p->{short}, @ids) if $all;    # before anything is changed
+        if ($mon) { ceph_must('mon', 'remove', $n); push @did, "monitor $n"; }
+        my $new = forget_in_ceph_conf($conf, $n);
+        write_pve("$PVE/ceph.conf", $new) if $new ne $conf;
+        for (@daemons) { ceph_must('auth', 'del', $_); my ($k, $x) = split /\./, $_, 2; push @did, ($k eq 'mgr' ? 'manager' : 'metadata server') . " $x"; }
+        ceph_settings_rm("mon.$n", "mgr.$n", map { "mds.$_" } mds_of($conf, $n));
+    } else { need_safe($n, $p->{short}, @ids); }
+    if ($all || $what eq 'drop') {
+        for (@ids) { ceph_must('osd', 'purge', $_, '--yes-i-really-mean-it'); push @did, "osd.$_"; }
+        ceph_settings_rm(map { "osd.$_" } @ids);
+    }
+    if ($all && $osds) {
+        ceph_do('osd', 'unset-group', 'noout', $n);    # says no when it isn't set, which is fine
+        ceph_must('osd', 'crush', 'remove', $n);
+        push @did, "$n in the CRUSH map";
+    }
+    note("removed from Ceph for $n: " . join(', ', @did)) if @did;
+    return { did => \@did };
+}
+# A monitor normally lets itself in when it starts. On evtest it never did after a rebuild, on 2026-12-27 and again a day later,
+# until it was added by hand. Ceph's map still listed its former rank as removed.
+sub count_monitor {
+    my ($n) = @_;
+    my $conf = slurp("$PVE/ceph.conf") // '';
+    my ($sec) = $conf =~ /^\s*\[mon\.\Q$n\E\][^\n]*\n(.*?)(?=^\s*\[|\z)/ms;
+    my ($ip) = ($sec // '') =~ /^\s*public[_ ]addr\s*=\s*([0-9a-fA-F.:]+)\s*$/m or die "The address of the monitor on $n isn't in Ceph's settings.\n";
+    my @in = @{ ceph_ask('quorum_status')->{quorum_names} // [] };
+    return if grep { $_ eq $n } @in;
+    my @mons = map { $_->{name} } @{ ceph_ask('mon', 'dump')->{mons} // [] };
+    die "Ceph has the monitor $n in its list, but can't reach it. Start it on its Ceph page.\n" if grep { $_ eq $n } @mons;
+    # Until the new one answers, the others have to be a majority with it in the list, or Ceph stands still.
+    die "Too few other monitors run. If this one didn't answer, Ceph would stand still.\n" if @in < int((@mons + 1) / 2) + 1;
+    ceph_must('mon', 'add', $n, $ip);
+    note("told Ceph to count the monitor on $n");
+    my $until = time + $NET_WAIT{mon} / 3;
+    while (time < $until) {
+        return if grep { $_ eq $n } @{ (eval { ceph_ask('quorum_status') } // {})->{quorum_names} // [] };
+        sleep_s($POLL);
+    }
+    die "Ceph has it in its list now, but it doesn't answer yet. Look at it on the Ceph page of $n.\n";
+}
+# Ceph has to say that it can do without these OSDs. If it can't yet, it starts to copy their data.
+sub need_safe {
+    my ($n, $short, @ids) = @_;
+    return if !@ids;
+    if ($short) {
+        my $only = without_osds(@ids)->{only};
+        die 'The only copy of some data may be on ' . osd_names(@ids) . " ($only placement groups). Nothing was removed.\n" if $only;
+        return;
+    }
+    my ($code, $out) = ceph_do('osd', 'safe-to-destroy', @ids);
+    return if !$code;
+    ceph_do('osd', 'unset-group', 'noout', $n);
+    ceph_must('osd', 'out', @ids);
+    die 'Ceph still needs the data on ' . osd_names(@ids) . '. It copies that to other disks now, if there is a node for it. Try again when it is healthy. Ceph says: ' . last_line($out) . "\n";
+}
+# Placement groups without these OSDs. `only`: can't be read already, or would have no full copy. `pause`: would have too few to be used.
+sub without_osds {
+    my (@ids) = @_;
+    my %mine = map { $_ => 1 } @ids;
+    my $l = ceph_ask('pg', 'dump', 'pgs');
+    $l = $l->{pg_stats} if ref $l eq 'HASH';
+    die "Ceph didn't say where its data is.\n" if ref $l ne 'ARRAY';
+    my $dump = ceph_ask('osd', 'dump');
+    my %up = map { $_->{osd} => $_->{up} } @{ $dump->{osds} // [] };
+    my (%need, %min);
+    my ($n, $pause) = (0, 0);
+    for my $p (@{ $dump->{pools} // [] }) {
+        $min{ $p->{pool} } = $p->{min_size} // 1;
+        $need{ $p->{pool} } = ($p->{type} // 1) != 3 ? 1 : (ceph_ask('osd', 'erasure-code-profile', 'get', $p->{erasure_code_profile} // 'default')->{k} || die "Ceph didn't say how a pool keeps its data.\n");
+    }
+    for my $g (@$l) {
+        my ($pool) = ($g->{pgid} // '') =~ /\A(\d+)\./ or next;
+        my ($state, $sum) = ($g->{state} // 'unknown', $g->{stat_sum} // {});
+        my %is = map { $_ => 1 } split /\+/, $state;
+        # "peered" has the data, but too few copies to be used
+        if (!($is{active} || $is{peered}) || $is{stale} || $is{down} || $is{incomplete} || $sum->{num_objects_unfound}) { $n++; next; }
+        my @on = grep { $up{$_} } @{ $g->{acting} // [] };
+        my @rest = grep { !$mine{$_} } @on;
+        next if @rest == @on;    # it works without them already
+        # a copy that is still being completed doesn't count
+        my $part = $state =~ /degraded/ && $state =~ /recover|backfill/ ? 1 : 0;
+        $n++ if @rest < ($need{$pool} // 1) + $part;
+        $pause++ if @rest < ($min{$pool} // 1);
+    }
+    return { only => $n, pause => $pause };
+}
+# Settings that Ceph keeps for one daemon, such as the measured speed of an OSD. The next one with that name would get them.
+sub ceph_settings_rm {
+    my %who = map { $_ => 1 } @_;
+    my $l = eval { ceph_ask('config', 'dump') } or return;
+    ceph_do('config', 'rm', $_->{section}, $_->{name}) for grep { $who{ $_->{section} // '' } && !($_->{mask} // '') } ref $l eq 'ARRAY' ? @$l : ();
+}
+# The node's sections of ceph.conf: those with its name, and metadata servers that belong to it.
+sub ceph_section_of {
+    my ($sec, $n) = @_;
+    my ($kind, $name) = $sec =~ /\A\s*\[(mon|mds|mgr)\.([^\]\s]+)\]/ or return;
+    my ($host) = $sec =~ /^\s*host\s*=\s*(\S+)/m;
+    return ($host // $name) eq $n ? ($kind, $name) : ();
+}
+sub mds_of {
+    my ($t, $n) = @_;
+    my %m = map { my ($k, $name) = ceph_section_of($_, $n); $k && $k eq 'mds' ? ($name => 1) : () } split /^(?=\s*\[)/m, $t;
+    return sort keys %m;
+}
+# ceph.conf without a node's own sections and its monitor's address.
+sub forget_in_ceph_conf {
+    my ($t, $n) = @_;
+    my %gone;
+    my $out = '';
+    for my $sec (split /^(?=\s*\[)/m, $t) {
+        if (ceph_section_of($sec, $n)) { $gone{$1} = 1 while $sec =~ /^\s*public[_ ]addr\s*=\s*(\S+)/mg; next; }
+        $out .= $sec;
+    }
+    if (%gone) { $out =~ s{^(\s*mon[_ ]host\s*=\s*)(.*)$}{ my ($a, $l) = ($1, $2); $a . join(' ', grep { my $x = $_; !grep { $x eq $_ || $x =~ /(?:\A|[\[:])\Q$_\E(?::\d|\z)/ } keys %gone } split /[\s,;]+(?![^\[]*\])/, $l) }me; }
+    return $out;
+}
+
+# Remove what Proxmox leaves of a node that is out of the cluster for good.
+sub node_clear {
+    my ($p) = @_;
+    need_root('Cleaning up after a node');
+    my $n = check_node($p->{node});
+    need_off($n);
+    die "$n is still in the cluster.\n" if corosync_nodes()->{$n};
+    # Settings of guests go only when each of them was named: the person saw the list.
+    my %go = map { ($_ => 1) } grep { /\A\d+\z/ } @{ ref $p->{guests} eq 'ARRAY' ? $p->{guests} : [] };
+    my @g = guest_files($n);
+    if (my @not = grep { !$go{ $_->{vmid} } } @g) { die "$n still has guests: " . names(@not) . ". Restore them on another node or delete them first.\n"; }
+    my $copy;
+    if (@g) {
+        require File::Path;
+        $copy = '/var/lib/easyvisor/gone-' . $n . POSIX::strftime('-%Y%m%d-%H%M%S', localtime);
+        File::Path::make_path("$ROOT$copy", { mode => 0700 });
+        for (@g) {
+            my $text = slurp($_->{file}) // die "Can't read the settings of $_->{name}.\n";
+            spew("$ROOT$copy/$_->{type}-$_->{vmid}.conf", $text);
+            die "Can't keep a copy of the settings of $_->{name}.\n" if (slurp("$ROOT$copy/$_->{type}-$_->{vmid}.conf") // '') ne $text;
+        }
+    }
+    forget_keys($n);
+    require File::Path;
+    my $dir = "$PVE/nodes/$n";
+    if (-d $dir) { File::Path::remove_tree($dir, { safe => 0, error => \my $err }); die "Can't delete $dir: " . join(', ', map { values %$_ } @$err) . "\n" if -d $dir; }
+    unlink keep_dir() . "/run-$n.json";
+    unlink keep_dir() . "/node-$n.json" if $p->{saved};
+    note("cleaned up after $n");
+    return { copy => $copy };
+}
+# The keys the old installation had, in the files every node shares.
+sub forget_keys {
+    my ($n) = @_;
+    my $ip = address_of($n) // (run_of($n) // {})->{ip};
+    my $edit = sub {
+        my ($file, $drop) = @_;
+        my $t = slurp($file) // return;
+        my $new = join '', grep { !$drop->($_) } split /^/, $t;
+        write_pve($file, $new) if $new ne $t;
+    };
+    $edit->("$PVE/priv/authorized_keys", sub { $_[0] =~ /\sroot\@\Q$n\E\s*\z/ });
+    require Digest::SHA;
+    $edit->("$PVE/priv/known_hosts", sub {
+        my ($hosts) = split ' ', $_[0];
+        for my $h (grep { defined } $n, $ip) {
+            return 1 if grep { $_ eq $h } split /,/, $hosts // '';
+            return 1 if ($hosts // '') =~ /\A\|1\|([^|]+)\|([^|]+)\z/ && Digest::SHA::hmac_sha1($h, decode_base64($1)) eq decode_base64($2);
+        }
+        return 0;
+    });
+}
+
+# ---- Letting the reinstalled node join again. This part runs on a node of the
+# cluster and works on the new one over SSH, with the root password that was set
+# during the installation. The password is only ever in memory.
+
+# The key a machine shows, for the person to compare and for us to insist on.
+sub host_look {
+    my ($p) = @_;
+    need_root('Reaching a node');
+    my $a = check_address($p->{address});
+    my %k = map { /\A\S+ (ssh-ed25519|ecdsa-sha2-\S+|ssh-rsa) (\S+)/ ? ($1 => $2) : () } lines_of($BIN{ssh_keyscan}, '-T', 6, '-t', 'ed25519,ecdsa,rsa', $a);
+    die "Nothing answers at $a over SSH. Is the installation finished, and is that its address?\n" if !%k;
+    my ($type) = $k{'ssh-ed25519'} ? 'ssh-ed25519' : sort keys %k;
+    require Digest::SHA;
+    (my $fp = Digest::SHA::sha256_base64(decode_base64($k{$type}))) =~ s/=+\z//;
+    return { key => "$type $k{$type}", fingerprint => "SHA256:$fp" };
+}
+
+# Run something as root on the new node. Returns its exit code and output.
+sub on_new {
+    my ($h, $in, @cmd) = @_;
+    my ($type, $key) = split ' ', $h->{key};
+    my $dir = $h->{dir} //= do { require File::Temp; File::Temp::tempdir('easyvisor-XXXXXX', DIR => $ROLL_RUN, CLEANUP => 1) };
+    spew("$dir/known", "$h->{address} $type $key\n");
+    spew("$dir/in", $in // '');
+    my $pid = open(my $out, '-|') // die "Can't start ssh: $!\n";
+    if (!$pid) {
+        open(STDIN, '<', "$dir/in");
+        open(STDERR, '>&', STDOUT);
+        POSIX::setsid();
+        @ENV{qw(SSH_ASKPASS SSH_ASKPASS_REQUIRE EASYVISOR_ASKED)} = ($SELF, 'force', $h->{password});
+        { no warnings 'exec'; exec { $BIN{ssh} } $BIN{ssh}, '-o', "UserKnownHostsFile=$dir/known", '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'StrictHostKeyChecking=yes', '-o', "HostKeyAlgorithms=" . ($type eq 'ssh-rsa' ? 'rsa-sha2-512,rsa-sha2-256' : $type),
+            '-o', 'PubkeyAuthentication=no', '-o', 'PreferredAuthentications=password,keyboard-interactive', '-o', 'NumberOfPasswordPrompts=1', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=10', '-o', 'LogLevel=ERROR', '-l', 'root', $h->{address}, join(' ', @cmd); }
+        POSIX::_exit(127);
+    }
+    my $text = '';
+    while (<$out>) { print $_ if $h->{show} && !/^EV-SAYS /; $text .= $_; }
+    close $out;
+    return ($? >> 8 || ($? ? 128 : 0), $text);
+}
+sub new_says {
+    my ($h, $what, $data) = @_;
+    my ($code, $out) = on_new($h, $json->encode($data // {}), "perl $HOME_DIR/easyvisor-agent newnode $what");
+    my ($msg) = $out =~ /^EV-SAYS (.*)$/m;
+    my $r = defined $msg ? eval { $json->decode(decode_base64($msg)) } : undef;
+    die 'The new node didn\'t answer: ' . last_line($out) . "\n" if !$r;
+    die "$r->{error}\n" if defined $r->{error};
+    return $r;
+}
+
+sub host_join {
+    my ($p) = @_;
+    need_root('Adding a node');
+    my $job = { node => check_node($p->{node}), address => check_address($p->{address}), key => $p->{key}, password => $p->{password}, net => $p->{net} ? 1 : 0 };
+    die "That isn't a machine's key.\n" if ($job->{key} // '') !~ m{\A(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-[a-z0-9-]+) [A-Za-z0-9+/=]+\z};
+    die "The password is missing.\n" if !defined $job->{password} || ref $job->{password} || $job->{password} eq '' || $job->{password} =~ /[\0\n]/;
+    my $m = members();
+    die "The cluster has no quorum.\n" if !$m || !$m->{quorate} || !-e "$PVE/corosync.conf";
+    die "$job->{node} is still in the cluster. Remove it first.\n" if corosync_nodes()->{ $job->{node} };
+    return { upid => background('evjoin', $job) };
+}
+
+# The links the new node gets: the ones it had, for as many as the cluster uses.
+sub links_for {
+    my ($run, $s) = @_;
+    my %use = map { $_ => 1 } map { keys %{ $_->{links} } } values %{ corosync_nodes() };
+    my $old = $run && %{ $run->{links} // {} } ? $run->{links} : ($s // {})->{links} // {};
+    return { map { $_ => $old->{$_} } grep { defined $old->{$_} } keys %use };
+}
+
+sub do_join {
+    my ($job) = @_;
+    my $n = $job->{node};
+    my ($s, $run) = (saved_of($n), run_of($n));
+    print "Connecting to $job->{address}\n";
+    my $self = slurp($SELF) // die "Can't read $SELF\n";
+    my ($code, $out) = on_new($job, $self, "umask 022; mkdir -p $HOME_DIR && cat > $HOME_DIR/.agent.new && chmod 755 $HOME_DIR/.agent.new && mv -f $HOME_DIR/.agent.new $HOME_DIR/easyvisor-agent");
+    if ($code) { die $out =~ /Permission denied/ ? "The new node refused that password for root.\n" : $out =~ /verification failed/i ? "The machine at $job->{address} is not the one that was shown before.\n" : "Can't work on the new node: " . last_line($out) . "\n"; }
+
+    my $new = new_says($job, 'look');
+    die "The machine at $job->{address} is called $new->{node}, not $n. The name is set during the installation, so install it again with the name $n.\n" if $new->{node} ne $n;
+    die "$n is in a cluster already.\n" if $new->{clustered};
+    die "$n has guests already ($new->{guests}). Proxmox only lets an empty node join.\n" if $new->{guests};
+    my ($here, $there) = (pve_version() // '', $new->{pve} // '');
+    print "It runs Proxmox VE $there, this node $here\n";
+    die "The cluster runs Proxmox VE $here and $n has $there. Install the same major version.\n" if ($here =~ /\A(\d+)/)[0] ne ($there =~ /\A(\d+)/ ? $1 : '');
+    my $off = abs(time - $new->{now});
+    die "The clock of $n is $off seconds off. Set it first: the cluster refuses sign-ins from the future.\n" if $off > 120;
+
+    my $links = links_for($run, $s);
+    $links->{0} //= $job->{address};
+    my $missing = sub { my ($x) = @_; return grep { $links->{$_} =~ /\A[0-9a-f.:]+\z/i && !$x->{addresses}{ $links->{$_} } } sort keys %$links; };
+    if (my @no = $missing->($new)) {
+        my $list = join ', ', map { $links->{$_} } @no;
+        die "$n doesn't have the address it uses in the cluster ($list), and no network settings were saved for it. Set up its network first.\n" if !$s || !$s->{files}{'/etc/network/interfaces'};
+        die "$n doesn't have the address it uses in the cluster ($list). Its saved network settings have it, so let them be put back too.\n" if !$job->{net};
+        my $text = ports_renamed(decode_base64($s->{files}{'/etc/network/interfaces'}{data}), $s->{ports}, $new->{ports});
+        print "Putting its network settings back, to get $list\n";
+        new_says($job, 'net', { text => $text, ip => $s->{ip}, undo => $NET_WAIT{undo} });
+        my @try = ($job->{address}, defined $s->{ip} && $s->{ip} ne $job->{address} ? $s->{ip} : ());
+        my ($until, $ok) = (time + $NET_WAIT{back});
+        while (!$ok && time < $until) {
+            sleep_s($POLL);
+            for my $a (@try) { $ok = eval { new_says({ %$job, address => $a }, 'netok') } and do { $job->{address} = $a; last; }; }
+        }
+        die "$n couldn't be reached with its old network settings, so it goes back to the ones from the installation by itself, within two minutes.\n" if !$ok;
+        $new = new_says($job, 'look');
+        @no = $missing->($new);
+        die "$n still doesn't have " . join(', ', map { $links->{$_} } @no) . ".\n" if @no;
+    }
+
+    # Proxmox's own command does the joining. It signs in here with the new node's key, so that has to be known first.
+    print "Making room for its new keys\n";
+    forget_keys($n);
+    my $keys = "$PVE/priv/authorized_keys";
+    my $t = slurp($keys) // '';
+    if (index($t, $new->{key}) < 0) {
+        $t .= "\n" if $t ne '' && $t !~ /\n\z/;
+        write_pve($keys, "$t$new->{key} root\@$n\n");
+    }
+    my $peer = address_of($NODE) // die "This node doesn't know its own address.\n";
+    my @mine = map { my ($ty, $k) = split ' ', slurp($_) // ''; defined $k ? "$ty $k" : () } glob "$ROOT/etc/ssh/ssh_host_*_key.pub";
+    print "Joining the cluster\n";
+    $job->{show} = 1;
+    my $done = eval { new_says($job, 'join', { peer => $peer, keys => \@mine, links => $links, votes => $run ? $run->{votes} : 1 }) };
+    my $why = $@;
+    $job->{show} = 0;
+    my $until = time + ($done ? $NET_WAIT{member} : $NET_WAIT{lost});    # the connection may break while it works after all
+    my $in = 0;
+    while (1) { my $m = members(); $in = $m && $m->{online}{$n}; last if $in || time >= $until; sleep_s($POLL); }
+    die $why if !$in && !$done;
+    die "$n joined, but it doesn't show up online yet. Look at corosync on it.\n" if !$in;
+    if ($run) { $run->{done}{joined} = time; keep_json("run-$n", $run); }
+    note("$n joined the cluster again");
+    print "$n is in the cluster\n";
+}
+
+# Network settings for a machine whose ports got other names: matched by their hardware address.
+# With $swapped, one card that is gone and one that is new are taken for the same: a card that was replaced,
+# or a virtual machine that was made again. Only for settings that wait for a person to look at them.
+sub ports_renamed {
+    my ($text, $old, $new, $swapped) = @_;
+    my %by = reverse %{ $new // {} };
+    my (%to, @gone, @lost);
+    for my $o (sort keys %{ $old // {} }) {
+        next if $text !~ /(?<![\w.-])\Q$o\E(?![\w-])/;
+        my $n = $by{ $old->{$o} };
+        if (!defined $n) { push @gone, "$o ($old->{$o})"; push @lost, $o; next; }
+        $to{$o} = $n if $n ne $o;
+    }
+    if ($swapped && @lost == 1) {
+        my %known = map { $_ => 1 } values %{ $old // {} };
+        my @fresh = grep { !$known{ $new->{$_} } } sort keys %{ $new // {} };
+        if (@fresh == 1) {
+            $to{ $lost[0] } = $fresh[0] if $fresh[0] ne $lost[0];
+            push @$swapped, $lost[0], $fresh[0];
+            @gone = ();
+        }
+    }
+    die 'This machine has no network port ' . join(', ', @gone) . ", which its saved network settings use. Set up its network by hand.\n" if @gone;
+    if (%to) { my $any = join '|', map { quotemeta } sort { length $b <=> length $a } keys %to; $text =~ s/(?<![\w.-])($any)(?![\w-])/$to{$1}/g; }
+    return $text;
+}
+
+# The other end of on_new(): what the new node does. Reads its instructions from standard input.
+sub newnode {
+    my ($what) = @_;
+    my $in = do { local $/; $json->decode(scalar(<STDIN>) || '{}') };
+    my $r = eval {
+        die "This isn't a step.\n" if ($what // '') !~ /\A(?:look|net|netok|join)\z/;
+        $what eq 'look' ? new_look() : $what eq 'net' ? new_net($in) : $what eq 'netok' ? new_netok() : new_join($in);
+    };
+    if (!$r) { my $e = $@ || 'No reason given'; chomp $e; $r = { error => $e }; }
+    print "\nEV-SAYS ", encode_base64($json->encode($r), ''), "\n";
+    return 0;
+}
+sub new_look {
+    my $pub = "$ROOT/root/.ssh/id_rsa.pub";
+    if (!-e $pub) { mkdir "$ROOT/root/.ssh", 0700; run_child($BIN{ssh_keygen}, '-q', '-t', 'rsa', '-b', 4096, '-N', '', '-f', "$ROOT/root/.ssh/id_rsa"); }
+    my ($type, $key) = split ' ', slurp($pub) // die "This node has no SSH key of its own.\n";
+    my %a = map { /\binet6? ([0-9a-f.:]+)\// ? ($1 => 1) : () } lines_of($BIN{ip}, '-o', 'addr', 'show');
+    return { node => $NODE, now => time, pve => pve_version(), clustered => (-e "$PVE/corosync.conf" || -e "$ROOT/etc/corosync/authkey") ? 1 : 0, guests => scalar(guest_files($NODE)), ports => ports(), addresses => \%a, key => "$type $key" };
+}
+sub new_net {
+    my ($in) = @_;
+    my ($file, $ok, $was) = ("$ROOT/etc/network/interfaces", "$ROLL_RUN/easyvisor-net-ok", slurp("$ROOT/etc/network/interfaces") // '');
+    my $hosts = slurp("$ROOT/etc/hosts") // '';
+    unlink $ok;
+    pipe(my $r, my $w) or die "Can't start: $!\n";
+    my $pid = fork() // die "Can't start: $!\n";
+    if (!$pid) {
+        # On its own from here, because the connection that asked for this breaks.
+        POSIX::setsid();
+        POSIX::_exit(0) if fork();
+        $SIG{$_} = 'IGNORE' for qw(HUP PIPE);
+        open(STDIN, '<', '/dev/null'); open(STDOUT, '>', '/dev/null'); open(STDERR, '>', '/dev/null');
+        close $r; close $w;
+        sleep_s($POLL < 1 ? 0 : 1);
+        eval {
+            spew($file, $in->{text});
+            spew("$ROOT/etc/hosts", own_line($hosts, $in->{ip})) if $in->{ip};
+            run_child($BIN{ifreload}, '-a');
+        };
+        my $until = time + $in->{undo};
+        sleep_s(0.5) while !-e $ok && time < $until;
+        if (!-e $ok) { eval { spew($file, $was); spew("$ROOT/etc/hosts", $hosts); run_child($BIN{ifreload}, '-a'); }; }
+        POSIX::_exit(0);
+    }
+    close $w; close $r;
+    waitpid($pid, 0);
+    return {};
+}
+sub new_netok { open(my $f, '>', "$ROLL_RUN/easyvisor-net-ok") or die "Can't write: $!\n"; close $f; return { ok => 1 }; }
+# The hosts file with this node's own line on another address: Proxmox finds its own address there.
+sub own_line { my ($t, $ip) = @_; $t =~ s/^[ \t]*(?!127\.|::1\b|#)[^\s#]\S*(?=[ \t](?:.*[ \t])?\Q$NODE\E(?:\s|$))/$ip/m; return $t; }
+sub new_join {
+    my ($in) = @_;
+    # pvecm signs in to the cluster's node without asking anything, so that node's key has to be known here.
+    my $known = "$ROOT/root/.ssh/known_hosts";
+    my $t = join '', grep { index($_, "$in->{peer} ") != 0 } split /^/, slurp($known) // '';
+    spew($known, $t . join('', map { "$in->{peer} $_\n" } @{ $in->{keys} }), 0600);
+    chdir '/';
+    my ($code) = run_shown($BIN{pvecm}, 'add', $in->{peer}, '--use_ssh', 1, '--votes', $in->{votes} // 1, map { ("--link$_", $in->{links}{$_}) } sort keys %{ $in->{links} });
+    die "Proxmox couldn't add this node to the cluster (exit code $code). The lines above say why.\n" if $code;
+    return { ok => 1 };
+}
+
+# ---- Updating a node that just joined again, on the node itself
+
+# It has the version of its installer, and mostly package sources that need a subscription, so its own sources come first.
+# The pages let a person install the updates: `sources` puts the package
+# sources back, `check` looks whether everything is installed. Without either it does all of it as a task.
+sub node_update {
+    my ($p) = @_;
+    need_root('Updating a node');
+    my $run = run_of($NODE);
+    die "$NODE isn't being rebuilt.\n" if !$run || !$run->{done}{joined};
+    die "Guests run on $NODE. Use the updates page instead.\n" if grep { ($_->{node} // '') eq $NODE && ($_->{status} // '') eq 'running' } all_guests();
+    if ($p->{sources}) {
+        return {} if $run->{sources} || $run->{update};    # once, so that what a person changed after it stays
+        my $s = saved_of($NODE);
+        open(my $null, '>', '/dev/null') or die "Can't write: $!\n";
+        my $was = select $null;
+        my $ok = eval { put_sources($s) if $s && !$run->{clean} && group_files($s, 'apt'); 1 };
+        my $why = $@;
+        select $was;
+        die $why if !$ok;
+        $run->{sources} = time;
+        keep_json("run-$NODE", $run);
+        return {};
+    }
+    return by_hand($p->{look}) if $p->{check};
+    return { upid => background('evupdate', {}) };
+}
+# Whether a person has installed all updates. The page can go on once nothing waits and nothing is half installed.
+# With `$look` it isn't noted, for a node that is older than the others although nothing waits.
+sub by_hand {
+    my ($look) = @_;
+    my ($code, $out) = run_child($BIN{apt}, 'update', '-o', 'DPkg::Lock::Timeout=60');
+    die "The package lists can't be read: " . last_line($out) . "\n" if $code;
+    my ($new) = simulate();
+    my ($bad, $audit) = run_child($BIN{dpkg}, '--audit');
+    my $half = $bad || ($audit // '') =~ /\S/ ? 1 : 0;
+    my $why = restart_why();
+    if (!%$new && !$half && !$look) {
+        my $run = run_of($NODE);
+        $run->{update} = { at => time, hand => 1, restart => $why ne '' ? 1 : 0 };
+        $run->{done}{update} = time;
+        keep_json("run-$NODE", $run);
+        note('all updates were installed by hand after joining again');
+    }
+    return { waiting => scalar(keys %$new), half => $half, restart => $why ne '' ? 1 : 0 };
+}
+sub do_update {
+    my $lock = upgrade_lock() // die "An upgrade is running here already.\n";
+    my $n;
+    my $ok = eval {
+        my ($run, $s) = (run_of($NODE), saved_of($NODE));
+        if ($s && !($run && $run->{clean}) && group_files($s, 'apt')) { print "Package sources\n"; put_sources($s); }
+        print "Package lists\n";
+        my ($code) = run_shown($BIN{apt}, 'update', '-o', 'DPkg::Lock::Timeout=600');
+        die "The package lists can't be read. Check its package sources, on its Repositories page\n" if $code;
+        my ($new, $gone) = simulate();
+        # A new installation brings Ceph's programs in the version of its installer, which can be a major version behind the cluster.
+        my $no = refuse_upgrade($new, $gone, !glob "$ROOT/var/lib/ceph/{mon,mgr,mds,osd}/*");
+        die "$no\n" if $no ne '';
+        $n = keys %$new;
+        print $n ? "Installing $n packages\n" : "Nothing to install\n";
+        upgrade() if $n;
+        1;
+    };
+    chomp(my $why = $ok ? '' : $@);
+    # Read again: the upgrade can take long.
+    if (my $run = run_of($NODE)) {
+        $run->{update} = { at => time, packages => $n, $ok ? (restart => restart_why() ne '' ? 1 : 0) : (problem => $why) };
+        $run->{done}{update} = time if $ok;
+        keep_json("run-$NODE", $run);
+    }
+    note("installed $n updates after joining again") if $ok && $n;
+    die "$why\n" if !$ok;
+}
+
+# ---- Putting settings back, on the node itself
+
+sub node_put {
+    my ($p) = @_;
+    need_root("Putting a node's settings back");
+    my @g = ref $p->{groups} eq 'ARRAY' ? @{ $p->{groups} } : ();
+    my %ok = map { $_ => 1 } @GROUPS;
+    die "Those aren't settings to put back.\n" if !@g || grep { ref $_ || !$ok{$_} } @g;
+    put_from(@g);
+    my @pick = grep { !ref && /\A(?:(?:mon|mgr|mds)\.[A-Za-z0-9][A-Za-z0-9_-]*)\z/ } @{ ref $p->{pick} eq 'ARRAY' ? $p->{pick} : [] };
+    return { upid => background('evsettings', { groups => \@g, pick => ref $p->{pick} eq 'ARRAY' ? \@pick : undef }) };
+}
+
+my $before;    # files that are replaced are kept here
+sub put_file {
+    my ($s, $path) = @_;
+    my $f = $s->{files}{$path} or return 0;
+    my $data = decode_base64($f->{data});
+    my $now = slurp("$ROOT$path");
+    return 0 if defined $now && $now eq $data;
+    require File::Path;
+    if (defined $now) { aside($path, 1); }
+    (my $dir = "$ROOT$path") =~ s{/[^/]+\z}{};
+    File::Path::make_path($dir);
+    spew("$ROOT$path", $data, $f->{mode});
+    chown $f->{uid}, $f->{gid}, "$ROOT$path" if $> == 0;
+    chmod $f->{mode}, "$ROOT$path";
+    print "  $path\n";
+    return 1;
+}
+# Keep a file that is in the way. Without `copy` it is moved there.
+sub aside {
+    my ($path, $copy) = @_;
+    require File::Path; require File::Copy;
+    $before //= "$ROOT/var/lib/easyvisor/before-" . POSIX::strftime('%Y%m%d-%H%M%S', localtime);
+    (my $dir = "$before$path") =~ s{/[^/]+\z}{};
+    File::Path::make_path($dir, { mode => 0700 });
+    ($copy ? File::Copy::copy("$ROOT$path", "$before$path") : File::Copy::move("$ROOT$path", "$before$path")) or die "Can't keep a copy of $path: $!\n";
+    chmod 0600, "$before$path";
+}
+sub group_files { my ($s, $g) = @_; return grep { $s->{files}{$_}{group} eq $g } sort keys %{ $s->{files} }; }
+sub must { my ($what, @cmd) = @_; my ($code) = run_shown(@cmd); die "$what failed (exit code $code)\n" if $code; }
+
+# Package sources as they were: also without the ones that the installation added.
+sub put_sources {
+    my ($s) = @_;
+    die "The saved package sources are for $s->{codename}, and this is " . (codename() // 'something else') . "\n" if ($s->{codename} // '') ne (codename() // '');
+    for (glob "$ROOT/etc/apt/sources.list.d/*.sources $ROOT/etc/apt/sources.list.d/*.list") { my $p = substr($_, length $ROOT); if (!$s->{files}{$p}) { aside($p); print "  $p set aside\n"; } }
+    put_file($s, $_) for group_files($s, 'apt');
+}
+
+my %PUT = (
+    names => sub {
+        my ($s) = @_;
+        put_file($s, '/etc/resolv.conf');
+        # The new installation's own lines stay; lines for other machines come back.
+        my $now = slurp("$ROOT/etc/hosts") // '';
+        my %have = map { my (undef, @n) = split ' ', s/#.*//r; map { $_ => 1 } @n } split /\n/, $now;
+        my @add = grep { my ($ip, @n) = split ' ', s/#.*//r; @n && !grep { $have{$_} || $_ eq $NODE } @n } split /\n/, decode_base64(($s->{files}{'/etc/hosts'} // {})->{data} // '');
+        if (@add) { aside('/etc/hosts', 1); spew("$ROOT/etc/hosts", $now . ($now =~ /\n\z/ ? '' : "\n") . join('', map { "$_\n" } @add)); print "  /etc/hosts\n"; }
+        if (my $z = $s->{files}{'/etc/timezone'}) { my $tz = decode_base64($z->{data}); $tz =~ s/\s+//g; must('Setting the time zone', $BIN{timedatectl}, 'set-timezone', $tz) if $tz =~ m{\A[A-Za-z0-9_+/-]+\z}; }
+        return '';
+    },
+    system => sub {
+        my ($s) = @_;
+        my $boot = 0;
+        my $n = 0;
+        for (group_files($s, 'system')) { my $did = put_file($s, $_); $n += $did; $boot ||= $did && m{\A/etc/(?:modprobe\.d|modules)}; }
+        must('Rebuilding the start-up image', $BIN{update_initramfs}, '-u', '-k', 'all') if $boot;
+        return $n ? 'restart' : '';
+    },
+    kernel => sub {
+        my ($s) = @_;
+        my %have = map { $_ => 1 } split ' ', slurp($CMDLINE) // '';
+        my @add = grep { !$have{$_} && /\A[\w.,:=+\/@-]+\z/ } kernel_options(join ' ', @{ $s->{kernel} // [] });
+        if (!@add) { print "  Nothing to add\n"; return ''; }
+        print "  Adding @add\n";
+        my $did = 0;
+        my $new = sub { my %h = map { $_ => 1 } split ' ', $_[0]; return join(' ', (split ' ', $_[0]), grep { !$h{$_} } @add); };
+        if (defined(my $c = slurp("$ROOT/etc/kernel/cmdline"))) { aside('/etc/kernel/cmdline', 1); my ($l) = split /\n/, $c; spew("$ROOT/etc/kernel/cmdline", $new->($l // '') . "\n"); $did = 1; }
+        if (defined(my $c = slurp("$ROOT/etc/default/grub"))) { aside('/etc/default/grub', 1); $did = 1 if $c =~ s/^(GRUB_CMDLINE_LINUX_DEFAULT=")([^"]*)"/$1 . $new->($2) . '"'/me; spew("$ROOT/etc/default/grub", $c); }
+        die "This node's boot settings weren't found\n" if !$did;
+        if (-e "$ROOT/etc/kernel/proxmox-boot-uuids") { must('Updating the boot loader', $BIN{proxmox_boot_tool}, 'refresh'); } else { must('Updating the boot loader', $BIN{update_grub}); }
+        return 'restart';
+    },
+    apt => sub {
+        my ($s) = @_;
+        # they are back since the updates by hand, and a person may have changed them after that
+        put_sources($s) if !(run_of($NODE) // {})->{sources};
+        must('Reading the package lists', $BIN{apt}, 'update', '-o', 'DPkg::Lock::Timeout=600');
+        my %have = map { s/:\w+\z//r => 1 } lines_of($BIN{dpkg_query}, '-W', '-f', '${binary:Package}\n');
+        my @want = grep { !$have{ s/:\w+\z//r } && /\A[a-z0-9][a-z0-9+.:-]+\z/ && !/\A(?:proxmox-kernel|pve-kernel|linux-|ceph|grub|shim|proxmox-grub|systemd-boot)/ } @{ $s->{packages} };
+        return '' if !@want;
+        print "  Installing @want\n";
+        local $ENV{DEBIAN_FRONTEND} = 'noninteractive';
+        my @apt = ($BIN{apt}, '-y', '-o', 'DPkg::Lock::Timeout=600', '-o', 'Dpkg::Use-Pty=0', '-o', 'Dpkg::Options::=--force-confold', 'install');
+        my ($code) = run_shown(@apt, @want);
+        return '' if !$code;
+        my @no;    # one that isn't there any more shouldn't hold up the others
+        for (@want) { ($code) = run_shown(@apt, $_); push @no, $_ if $code; }
+        die 'Not installed: ' . join(', ', @no) . "\n" if @no;
+        return '';
+    },
+    users => sub {
+        my ($s) = @_;
+        for my $u (@{ $s->{users} }) {
+            if (defined getpwnam($u->{name})) { print "  $u->{name} is there already\n"; next; }
+            must("Adding $u->{name}", $BIN{useradd}, '-m', '-u', $u->{uid}, '-d', $u->{home}, '-s', $u->{shell}, '-c', $u->{about}, '--', $u->{name});
+            my $pid = open(my $to, '|-', $BIN{chpasswd}, '-e') or die "Can't set a password: $!\n";
+            print $to "$u->{name}:$u->{hash}\n";
+            close $to or die "The password of $u->{name} wasn't set\n";
+            for my $g (@{ $u->{groups} }) { run_child($BIN{usermod}, '-aG', $g, '--', $u->{name}) if defined getgrnam($g); }
+            print "  $u->{name}\n";
+        }
+        return '';
+    },
+    own => sub {
+        my ($s) = @_;
+        put_file($s, $_) for group_files($s, 'own');
+        run_child($BIN{systemctl}, 'daemon-reload');
+        my @bad;
+        for my $u (grep { $s->{units}{$_} && !/\.mount\z/ } sort keys %{ $s->{units} }) { next if $u =~ /\Aeasyvisor-(?!web|runner)/; my ($c, $o) = run_child($BIN{systemctl}, 'enable', $u); push @bad, $u if $c; }
+        die 'Not turned on: ' . join(', ', @bad) . "\n" if @bad;
+        return '';
+    },
+    disks => sub {
+        my ($s) = @_;
+        my @bad;
+        my %there = map { (split)[0] => 1 } lines_of($BIN{zpool}, 'list', '-Ho', 'name');
+        for my $p (@{ $s->{pools} }) {
+            next if $there{ $p->{name} };
+            # Forced, because ZFS remembers that the old installation used it.
+            my ($c) = run_shown($BIN{zpool}, 'import', '-f', '-d', '/dev/disk/by-id', $p->{guid});
+            if ($c) { push @bad, "ZFS pool $p->{name}"; } else { print "  ZFS pool $p->{name}\n"; }
+        }
+        my $here = sub { my ($d) = @_; $d =~ s/\A(UUID|LABEL|PARTUUID|PARTLABEL)="?([^"]*)"?\z/'\/dev\/disk\/by-' . lc($1) . "\/$2"/e; return $d !~ m{\A/dev/} || -e "$ROOT$d"; };
+        for my $path (grep { /\.mount\z/ } group_files($s, 'disks')) {
+            my ($what) = decode_base64($s->{files}{$path}{data}) =~ /^What=(\S+)/m;
+            my ($unit) = $path =~ m{([^/]+)\z};
+            if (!defined $what || !$here->($what)) { push @bad, "$unit (its disk isn't there)"; next; }
+            put_file($s, $path);
+            run_child($BIN{systemctl}, 'daemon-reload');
+            my ($c, $o) = run_child($BIN{systemctl}, 'enable', '--now', $unit);
+            push @bad, "$unit (" . last_line($o) . ')' if $c;
+        }
+        my $now = slurp("$ROOT/etc/fstab") // '';
+        my %have = map { my @x = split; @x > 1 && $x[0] !~ /\A#/ ? ($x[1] => 1) : () } split /\n/, $now;
+        my $add = '';
+        for (split /\n/, decode_base64(($s->{files}{'/etc/fstab'} // {})->{data} // '')) {
+            my ($dev, $at, $type) = split;
+            next if !defined $type || $dev =~ /\A#/ || $at !~ m{\A/.} || $at =~ m{\A/boot} || $type =~ /\A(?:swap|proc|tmpfs)\z/ || $have{$at};
+            if (!$here->($dev)) { push @bad, "$at (its disk isn't there)"; next; }
+            require File::Path;
+            File::Path::make_path("$ROOT$at");
+            $add .= "$_\n";
+            print "  $at\n";
+        }
+        if ($add ne '') { aside('/etc/fstab', 1); spew("$ROOT/etc/fstab", $now . ($now =~ /\n\z/ ? '' : "\n") . $add); run_child($BIN{systemctl}, 'daemon-reload'); my ($c, $o) = run_child('/usr/bin/mount', '-a'); push @bad, 'mounting: ' . last_line($o) if $c; }
+        die 'Not there: ' . join(', ', @bad) . "\n" if @bad;
+        return '';
+    },
+    ceph => sub {
+        my ($s) = @_;
+        my $c = $s->{ceph} or do { print "  Ceph wasn't used\n"; return ''; };
+        return '' if !-e "$PVE/ceph.conf";
+        if (!-e "$ROOT/usr/bin/ceph-osd") {
+            die "It isn't known which version of Ceph it had. Install Ceph from its Ceph page, then try again\n" if ($c->{version} // '') !~ /\A[a-z]+\z/;
+            # Proxmox's command asks apt's question on its input.
+            my $pid = open(my $out, '-|') // die "Can't start pveceph: $!\n";
+            if (!$pid) {
+                open(STDERR, '>&', STDOUT);
+                pipe(my $r, my $w) or POSIX::_exit(127);
+                syswrite($w, "y\n" x 20);
+                close $w;
+                open(STDIN, '<&', $r);
+                { no warnings 'exec'; exec { $BIN{pveceph} } $BIN{pveceph}, 'install', '--version', $c->{version}, '--repository', $c->{repo}; }
+                POSIX::_exit(127);
+            }
+            print while <$out>;
+            close $out or die "Installing Ceph failed\n";
+        }
+        mkdir "$ROOT/etc/ceph";
+        symlink("$PVE/ceph.conf", "$ROOT/etc/ceph/ceph.conf") if !-e "$ROOT/etc/ceph/ceph.conf";
+        my @bad;
+        # Mostly its former OSDs are gone from Ceph since before the new installation, and new ones are made by hand.
+        # Those that Ceph still has were left on their disks, because their data had no other place.
+        my $mine = ceph_osds_of($NODE) // {};
+        if (my @ids = sort { $a <=> $b } grep { $mine->{$_} } @{ $c->{osds} }) {
+            print '  Starting ' . osd_names(@ids) . " from their disks\n";
+            run_shown($BIN{ceph_volume}, 'lvm', 'activate', '--all');
+            my ($until, @down) = (time + $NET_WAIT{osds});
+            while (1) {
+                my $now = eval { ceph_osds_of($NODE) } // {};
+                @down = grep { ($now->{$_} // '') ne 'up' } @ids;
+                last if !@down || time >= $until;
+                sleep_s($POLL);
+            }
+            # A disk to keep is detached during the installation, and is easily forgotten. Then Ceph goes on waiting for it.
+            my %here = map { $_ => 1 } osds_here();
+            my @gone = grep { !$here{$_} } @down;
+            push @bad, map { "osd.$_ isn't running" } grep { $here{$_} } @down;
+            push @bad, 'No disk in this node has ' . osd_names(@gone) . '. Ceph still waits for it' if @gone;
+            # Ceph may copy their data elsewhere from now on, which it was told not to do.
+            if (!@gone && !eval { no_longer_wait($NODE); 1 }) { chomp(my $why = $@); push @bad, "Ceph still waits for this node: $why"; }
+        }
+        my %new;
+        for (@{ $c->{services} }) {
+            my ($kind, $name) = @$_;
+            next if -e "$ROOT/var/lib/ceph/$kind/ceph-$name";
+            print "  Adding $kind.$name\n";
+            my ($x) = run_shown($BIN{pvesh}, 'create', "/nodes/$NODE/ceph/$kind/$name");
+            $new{$name} = 1 if $kind eq 'mon' && !$x;
+            push @bad, "$kind.$name wasn't added" if $x;
+        }
+        # Proxmox is content when a monitor runs. It can run and never be let in, and then there is one less than it looks.
+        if (my @mon = grep { -e "$ROOT/var/lib/ceph/mon/ceph-$_" || $new{$_} } map { $_->[0] eq 'mon' ? $_->[1] : () } @{ $c->{services} }) {
+            my ($until, @out) = (time + $NET_WAIT{mon});
+            while (1) {
+                my %in = map { $_ => 1 } @{ (eval { ceph_ask('quorum_status') } // {})->{quorum_names} // [] };
+                @out = grep { !$in{$_} } @mon;
+                last if !@out || time >= $until;
+                sleep_s($POLL);
+            }
+            for my $m (@out) {
+                print "  Ceph doesn't count mon.$m yet. Telling it to\n";
+                next if eval { count_monitor($m); 1 };
+                chomp(my $why = $@);
+                print "  $why\n";
+                push @bad, "The monitor $m runs, but Ceph doesn't count it";
+            }
+        }
+        die join('. ', @bad) . "\n" if @bad;
+        return '';
+    },
+    big => \&unpack_big,
+    network => sub {
+        my ($s) = @_;
+        my $path = '/etc/network/interfaces';
+        my $f = $s->{files}{$path} or return '';
+        my @swapped;
+        my $text = ports_renamed(decode_base64($f->{data}), $s->{ports}, ports(), \@swapped);
+        print "  The network card $swapped[0] was replaced. The new one" . ($swapped[1] eq $swapped[0] ? '' : ", $swapped[1],") . " takes over its settings.\n" if @swapped;
+        put_file($s, $_) for grep { $_ ne $path } group_files($s, 'network');
+        if ($text eq (slurp("$ROOT$path") // '')) { print "  As it was already\n"; return ''; }
+        # Proxmox shows this file as changes that wait, and applies them when the person says so.
+        spew("$ROOT$path.new", $text);
+        print "  Waits on the Network page. Look at the changes there and press Apply.\n";
+        return 'network';
+    },
+);
+my %SAY = (names => 'Hosts, DNS and time zone', system => 'System settings', kernel => 'Kernel options', apt => 'Package sources and packages', users => 'Linux users', own => 'Your own files', big => 'Folders on a storage', disks => 'Pools and mounts', ceph => 'Ceph', network => 'Network');
+
+# Where the settings come from. A clean rebuild only sets Ceph up again, from what the cluster knew about it.
+sub put_from {
+    my (@g) = @_;
+    my ($run, $s) = (run_of($NODE), saved_of($NODE));
+    my $ceph = $run ? $run->{ceph} : undef;
+    if ($run && $run->{clean}) {
+        die "In a clean rebuild only Ceph is set up again.\n" if grep { $_ ne 'ceph' } @g;
+        return { ceph => $ceph };
+    }
+    return $s if $s;
+    die "Nothing was saved for $NODE.\n" if !$ceph || grep { $_ ne 'ceph' } @g;
+    return { ceph => $ceph };
+}
+# Services that came back, but not the program they start, such as one in a folder that nobody chose to save.
+sub without_program {
+    my ($s) = @_;
+    my @out;
+    for my $u (grep { $s->{units}{$_} && /\.service\z/ } sort keys %{ $s->{units} // {} }) {
+        next if $u =~ /\Aeasyvisor-(?!web|runner)/;
+        my ($path) = (slurp("$ROOT/etc/systemd/system/$u") // '') =~ m{^\s*ExecStart\s*=\s*[-\@:+!]*(/[^\s"']+)}m or next;
+        push @out, "$u can't start, because $path isn't there" if $path !~ /[%\$]/ && !-e "$ROOT$path" && !-l "$ROOT$path";
+    }
+    return @out;
+}
+sub do_put {
+    my ($job) = @_;
+    my $s = put_from(@{ $job->{groups} });
+    # Only the parts of Ceph that were picked
+    if ($s->{ceph} && $job->{pick}) {
+        my %p = map { $_ => 1 } @{ $job->{pick} };
+        $s->{ceph}{services} = [grep { $p{"$_->[0].$_->[1]"} } @{ $s->{ceph}{services} }];
+    }
+    my %want = map { $_ => 1 } @{ $job->{groups} };
+    my (@bad, %after);
+    for my $g (grep { $want{$_} } @GROUPS) {
+        print "$SAY{$g}\n";
+        my $r = eval { $PUT{$g}->($s) };
+        if (defined $r) { $after{$r} = 1 if $r ne ''; next; }
+        chomp(my $why = $@);
+        print "  PROBLEM: $why\n";
+        push @bad, "$SAY{$g}: $why";
+    }
+    push @bad, map { "Services: $_" } without_program($s) if $want{own};
+    print "Replaced files are in " . substr($before, length $ROOT) . "\n" if defined $before;
+    my $run = run_of($NODE);
+    if ($run) {
+        $run->{problems} = \@bad;
+        $run->{after} = [sort keys %after];
+        $run->{put} = { map { $_ => 1 } keys %{ $run->{put} // {} }, keys %want };
+        $run->{done}{settings} = time;
+        keep_json("run-$NODE", $run);
+    }
+    print "Restart the node to use all of it\n" if $after{restart};
+    die scalar(@bad) . (@bad == 1 ? ' part' : ' parts') . " had a problem: " . join('; ', @bad) . "\n" if @bad;
+}
+
+# ---- Long work, as a Proxmox task that doesn't need this connection
+
+# What was needed to sign in to another machine goes away again, however it ends.
+sub with_new { my ($job, $do) = @_; my $ok = eval { $do->($job); 1 }; my $why = $@; if ($job->{dir}) { unlink glob "$job->{dir}/*"; rmdir $job->{dir}; } die $why if !$ok; }
+my %JOBS = (evjoin => sub { with_new($_[0], \&do_join) }, evvote => sub { with_new($_[0], \&do_vote) }, evsettings => \&do_put, evupdate => \&do_update, evpack => \&do_pack);
+
+sub background {
+    my ($type, $job) = @_;
+    pipe(my $r, my $w) or die "Can't start: $!\n";
+    pipe(my $jr, my $jw) or die "Can't start: $!\n";
+    my $pid = fork() // die "Can't start: $!\n";
+    if (!$pid) {
+        close $r; close $jw;
+        POSIX::setsid();
+        $SIG{$_} = 'DEFAULT' for qw(TERM INT PIPE);
+        $SIG{HUP} = 'IGNORE';
+        open(STDIN, '<', '/dev/null'); open(STDOUT, '>', '/dev/null'); open(STDERR, '>&', $w);
+        POSIX::_exit(0) if fork();
+        fcntl($_, Fcntl::F_SETFD(), 0) for $w, $jr;
+        { no warnings 'exec'; exec($^X, $SELF, 'job', $type, fileno($jr), fileno($w)); }
+        POSIX::_exit(127);
+    }
+    close $w; close $jr;
+    { local $SIG{PIPE} = 'IGNORE'; put_all($jw, $json->encode($job)); }    # not as an argument: anyone can read those
+    close $jw;
+    waitpid($pid, 0);
+    my $out = '';
+    while ($out !~ /^UPID:\S+\n/m && length $out < 20000) {
+        my $n = sysread($r, $out, 4096, length $out);
+        next if !defined $n && $! == EINTR;
+        last if !$n;
+    }
+    die "Proxmox couldn't start this as a task" . ($out =~ /(\S.*)/ ? ": $1" : '') . ".\n" if $out !~ /^(UPID:\S+)\n/m;
+    return $1;
+}
+sub job {
+    my ($type, $from, $tell) = @_;
+    my $do = $JOBS{ $type // '' } or return 2;
+    return 2 if grep { ($_ // '') !~ /\A\d+\z/ } $from, $tell;
+    open(my $in, '<&=', $from) or return 3;
+    open(my $to, '>&=', $tell) or return 3;
+    $to->autoflush(1);
+    my $data = do { local $/; $json->decode(scalar <$in>) };
+    close $in;
+    return as_task($type, $data->{node}, $to, sub { local $| = 1; $do->($data) }) ? 0 : 3;
+}
+
+# ---- Talking to Easyvisor ------------------------------------------------------
+
+sub answer {
+    my ($line) = @_;
+    my $m = eval { $json->decode(decode_base64($line)) };
+    return undef if ref $m ne 'HASH';
+    my $do = $m->{do} // '';
+    return { id => $m->{id}, ok => JSON::PP::true, end => JSON::PP::true } if $do eq 'end';
+    my $action = $ACTIONS{$do} or return { id => $m->{id}, ok => JSON::PP::false, error => "This version of the agent can't do that ($VERSION)." };
+    my $result = eval { $action->($m) };
+    if (my $err = $@) {
+        chomp $err;
+        return { id => $m->{id}, ok => JSON::PP::false, error => $err };
+    }
+    return { id => $m->{id}, ok => JSON::PP::true, result => $result };
+}
+
+sub send_msg {
+    my ($out, $msg) = @_;
+    my $data = "\x1eEV:" . encode_base64($json->encode($msg), '') . "\n";
+    while (length $data) {
+        my $n = syswrite($out, $data);
+        next if !defined $n && $! == EINTR;
+        return 0 if !defined $n;
+        substr($data, 0, $n) = '';
+    }
+    return 1;
+}
+
+# Serve until the connection closes, Easyvisor ends it, or nothing has used it for $IDLE seconds.
+sub serve {
+    my ($in, $out) = @_;
+    my $stop = 0;
+    # Signals only set a flag, so an action that is running finishes first.
+    local $SIG{HUP} = local $SIG{TERM} = local $SIG{INT} = sub { $stop = 1 };
+    local $SIG{PIPE} = 'IGNORE';
+    my $node = (POSIX::uname())[1];
+    send_msg($out, { hello => { version => $VERSION, node => $node, user => scalar(getpwuid($>)) // "$>", actions => [sort keys %ACTIONS], idle => $IDLE } });
+
+    my $buf = '';
+    my $last = time;
+    while (!$stop) {
+        my $left = $last + $IDLE - time;
+        if ($left <= 0) {
+            send_msg($out, { bye => 'idle' });
+            last;
+        }
+        my $bits = '';
+        vec($bits, fileno($in), 1) = 1;
+        next if select($bits, undef, undef, $left < 5 ? $left : 5) <= 0;
+        my $n = sysread($in, $buf, 4096, length $buf);
+        next if !defined $n && $! == EINTR;
+        last if !$n;
+        last if length $buf > $MAX_LINE;
+        while (!$stop && $buf =~ s/\A([^\n]*)\n//) {
+            my $a = answer($1) // next;
+            $last = time;
+            return if !send_msg($out, $a) || $a->{end};
+        }
+    }
+}
+
+sub main {
+    my ($cmd, @args) = @_;
+    # ssh asks this program for the password (see on_new).
+    if (defined $ENV{EASYVISOR_ASKED}) { print "$ENV{EASYVISOR_ASKED}\n"; return 0; }
+    $cmd //= '';
+    if ($cmd eq 'version') { print "$VERSION\n"; return 0; }
+    if ($cmd eq 'task') { return task(@args); }
+    if ($cmd eq 'cleanup') { return cleanup(@args); }
+    if ($cmd eq 'job' || $cmd eq 'newnode') {
+        my $code = eval { $cmd eq 'job' ? job(@args) : newnode(@args) };
+        print STDERR $@ if $@;
+        return $code // 1;
+    }
+    if ($cmd eq 'roll' || $cmd eq 'upgrade') {
+        my $code = eval { $cmd eq 'roll' ? roll() : do { my $lock = upgrade_lock() or die "Another upgrade is running.\n"; upgrade(); 0 } };
+        print STDERR $@ if $@;
+        return $code // 1;
+    }
+    if ($cmd eq 'shell') {
+        my $code = eval { shell(@args) };
+        print STDERR $@ if $@;
+        return $code // 1;
+    }
+    if ($cmd eq 'run') {
+        if (-t STDIN) {
+            system('stty', 'raw', '-echo');
+            serve(\*STDIN, \*STDOUT);
+            system('stty', 'sane');
+        } else {
+            serve(\*STDIN, \*STDOUT);
+        }
+        return 0;
+    }
+    print STDERR "Easyvisor starts this program itself. Usage: easyvisor-agent run | shell ID | version\n";
+    return 2;
+}
+
+exit main(@ARGV) if !caller;
+1;

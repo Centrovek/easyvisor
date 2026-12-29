@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- the colours of Easyvisor's dark theme (docs/DESIGN-STANDARDS.md) -->
+    <color name="bg">#0f1318</color>
+    <color name="panel">#171c23</color>
+    <color name="line">#2a323d</color>
+    <color name="text">#e6ebf1</color>
+    <color name="mute">#8b96a5</color>
+    <color name="acc">#4f9cf9</color>
+    <color name="bad">#ef5b5b</color>
+    <style name="App" parent="android:Theme.Material.NoActionBar">
+        <item name="android:colorAccent">@color/acc</item>
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:alertDialogTheme">@style/Box</item>
+    </style>
+    <style name="Box" parent="android:Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">@color/acc</item>
+        <item name="android:colorBackground">@color/panel</item>
+        <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:buttonBarButtonStyle">@style/BoxButton</item>
+    </style>
+    <style name="BoxButton" parent="android:Widget.Material.Button.Borderless.Colored">
+        <item name="android:textAllCaps">false</item>
+    </style>
+</resources>

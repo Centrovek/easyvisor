@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background>
+        <shape><gradient android:angle="315" android:startColor="#4f9cf9" android:endColor="#8b5cf6" /></shape>
+    </background>
+    <foreground>
+        <vector android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+            <!-- the E of client/src/app/icons/plain.svg -->
+            <group android:scaleX=".45" android:scaleY=".45" android:translateX="27.9" android:translateY="25.2">
+                <path android:fillColor="#ffffff" android:pathData="M27 18H87.5A6.5 6.5 0 0 1 94 24.5V29.5A6.5 6.5 0 0 1 87.5 36H41V55H79.5A6.5 6.5 0 0 1 86 61.5V66.5A6.5 6.5 0 0 1 79.5 73H41V92H87.5A6.5 6.5 0 0 1 94 98.5V103.5A6.5 6.5 0 0 1 87.5 110H27A5 5 0 0 1 22 105V23A5 5 0 0 1 27 18Z" />
+                <path android:fillColor="#ee7a0a" android:pathData="M80.8 27a4.7 4.7 0 1 0 9.4 0a4.7 4.7 0 1 0 -9.4 0" />
+                <path android:fillColor="#8b5cf6" android:pathData="M72.8 64a4.7 4.7 0 1 0 9.4 0a4.7 4.7 0 1 0 -9.4 0" />
+                <path android:fillColor="#3b82f6" android:pathData="M80.8 101a4.7 4.7 0 1 0 9.4 0a4.7 4.7 0 1 0 -9.4 0" />
+            </group>
+        </vector>
+    </foreground>
+</adaptive-icon>

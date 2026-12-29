@@ -1,0 +1,19 @@
+[Unit]
+Description=Easyvisor for Proxmox VE (Passthrough)
+After=network-online.target pveproxy.service
+Wants=pveproxy.service
+
+[Service]
+User=www-data
+Group=www-data
+ExecStart=/opt/easyvisor/easyvisor -listen 0.0.0.0:8010 -upstream https://127.0.0.1:8006 -tls-cert /etc/pve/local/pve-ssl.pem -tls-key /etc/pve/local/pve-ssl.key -ui /opt/easyvisor/ui -app /opt/easyvisor/app -themes /var/lib/easyvisor/themes
+Restart=on-failure
+# /var/lib/easyvisor: the themes folder, writable despite ProtectSystem=strict
+StateDirectory=easyvisor
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

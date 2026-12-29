@@ -1,0 +1,21 @@
+[Unit]
+Description=Easyvisor web server for Proxmox VE
+Wants=network-online.target easyvisor-runner.service pve-cluster.service
+After=network-online.target easyvisor-runner.service pve-cluster.service
+
+[Service]
+User=www-data
+Group=www-data
+# Change these in /etc/default/easyvisor, which an update leaves alone.
+Environment=LISTEN=:8011 FALLBACK=https://127.0.0.1:8006
+EnvironmentFile=-/etc/default/easyvisor
+ExecStart=/opt/easyvisor/easyvisor-web -listen ${LISTEN} -app /opt/easyvisor/web -node-certs /etc/pve/local -fallback ${FALLBACK}
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

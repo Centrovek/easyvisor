@@ -1,0 +1,47 @@
+plugins { id 'com.android.application' }
+
+def web = file('../../../client/dist/web')
+
+android {
+    namespace = 'com.centrovek.easyvisor'
+    compileSdk = 36
+    defaultConfig {
+        applicationId = 'com.centrovek.easyvisor'
+        minSdk = 29 // Android 10: the first that hands over the certificate a web view refused
+        targetSdk = 36
+        // each build on GitHub is newer than the one before, so it installs over one signed with the same key
+        versionCode = (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger()
+        versionName = "0.1.$versionCode-alpha"
+        testInstrumentationRunner = 'androidx.test.runner.AndroidJUnitRunner'
+    }
+    // No key is in the repository. A debug build uses the debug key of the computer it is made on. A release
+    // is signed only where these say with what (mobile/README.md, "A signed release"), and is unsigned otherwise.
+    def keystore = System.getenv('EASYVISOR_KEYSTORE')
+    if (keystore) signingConfigs {
+        release { storeFile = file(keystore); storePassword = System.getenv('EASYVISOR_KEYSTORE_PASSWORD'); keyAlias = 'easyvisor'; keyPassword = System.getenv('EASYVISOR_KEYSTORE_PASSWORD') }
+    }
+    buildTypes {
+        // its own name and id, so a release can be installed beside it
+        debug { applicationIdSuffix = '.test'; versionNameSuffix = '-test' }
+        release { if (keystore) signingConfig = signingConfigs.release }
+    }
+    compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+    lint { warningsAsErrors = false; abortOnError = true }
+}
+
+// Easyvisor's pages: the same build a node would serve, packed into the app.
+def pages = tasks.register('pages', Sync) {
+    from(web)
+    into(layout.buildDirectory.dir('pages/easyvisor-app'))
+    doFirst { if (!new File(web, 'index.html').exists()) throw new GradleException('Build the pages first: npm run build:web in client/') }
+}
+android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('pages'))
+tasks.named('preBuild') { dependsOn pages }
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.14.0'
+    androidTestImplementation 'androidx.test:runner:1.6.2'
+    androidTestImplementation 'androidx.test:core:1.6.1'
+    androidTestImplementation 'androidx.test.ext:junit:1.2.1'
+    androidTestImplementation 'androidx.test.uiautomator:uiautomator:2.3.0'
+}

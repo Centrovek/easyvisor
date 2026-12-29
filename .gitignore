@@ -1,0 +1,7 @@
+node_modules/
+dist/
+/spike/proxy/easyvisor
+/private/
+
+# Packages made by deploy/package/build.sh
+/deploy/package/out/

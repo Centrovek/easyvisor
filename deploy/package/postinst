@@ -1,0 +1,61 @@
+#!/bin/sh
+set -e
+
+SERVICES="easyvisor-runner.service easyvisor-web.service"
+
+case "$1" in
+triggered)
+    # Proxmox's own code was updated. The runner keeps what it loaded, so it starts again, as
+    # Proxmox's services do. Tasks that are running go on.
+    deb-systemd-invoke try-restart easyvisor-runner.service || true
+    exit 0
+    ;;
+configure)
+    ;;
+*)
+    exit 0
+    ;;
+esac
+
+# Copies made by hand, before there was a package, would hide the package's services.
+for s in $SERVICES; do
+    f=/etc/systemd/system/$s
+    if [ -f "$f" ] && [ ! -L "$f" ] && grep -q '^ExecStart=/opt/easyvisor/' "$f"; then
+        # Its link would point to nothing. It is switched on again below.
+        link=/etc/systemd/system/multi-user.target.wants/$s
+        if [ -L "$link" ] && [ "$(readlink "$link")" = "$f" ]; then rm -f "$link"; fi
+        mv "$f" "$f.before-package"
+        echo "Easyvisor: moved the hand-made $f to $f.before-package"
+    fi
+done
+
+for s in $SERVICES; do
+    deb-systemd-helper unmask "$s" >/dev/null || true
+    # Not on if someone turned it off since the last version.
+    if deb-systemd-helper --quiet was-enabled "$s"; then
+        deb-systemd-helper enable "$s" >/dev/null || true
+    else
+        deb-systemd-helper update-state "$s" >/dev/null || true
+    fi
+done
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+    # Leaves out a service that was switched off.
+    deb-systemd-invoke restart $SERVICES || true
+    # The runner needs a few seconds to load Proxmox's code.
+    sleep 5
+    bad=
+    for s in $SERVICES; do
+        if systemctl is-enabled --quiet "$s" && ! systemctl is-active --quiet "$s"; then bad="$bad $s"; fi
+    done
+    if [ -n "$bad" ]; then
+        echo "Easyvisor: not running:$bad" >&2
+        echo "See why with: journalctl -n 30 -u easyvisor-runner -u easyvisor-web" >&2
+    elif systemctl is-active --quiet easyvisor-web.service; then
+        listen=$(sed -n 's/^LISTEN=//p' /etc/default/easyvisor 2>/dev/null | tail -n 1 | tr -d "\"'")
+        port=${listen##*:}
+        echo "Easyvisor is running: https://$(hostname -f 2>/dev/null || hostname):${port:-8011}"
+    fi
+fi
+exit 0

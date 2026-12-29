@@ -1,0 +1,336 @@
+#!/usr/bin/perl
+# The part of the Easyvisor web server that runs as root on a Proxmox VE node
+#. It runs Proxmox's own code in this process instead of
+# sending requests to Proxmox's API service (pveproxy and pvedaemon).
+#
+# It listens only on a local socket. One request per connection, as one line of
+# JSON:
+#   { method, path, params, ticket, token, ip }    a call of Proxmox's
+#   { do, node, params, ticket, token, ip }        an action Proxmox doesn't offer
+#   { hello: true }                                which of those there are
+# and one JSON answer, up to the end of the connection:
+#   { status, body }        done, or refused by Proxmox
+#   { unlisted: true }      not on the list below, nothing ran
+#   { elsewhere: "node2" }  belongs to another node, nothing ran
+#
+# It doesn't trust the web server in front of it: every request carries the
+# user's own Proxmox ticket, and Proxmox's code checks that ticket, the second
+# factor and the user's permissions here.
+package EasyvisorRunner;
+use strict;
+use warnings;
+use Cwd ();
+use Errno qw(EINTR);
+use File::Basename ();
+use IO::Socket::UNIX;
+use POSIX ();
+
+our $VERSION = '0.0.0-dev';    # set when the package is built
+our $MAX_REQUEST = 1024 * 1024;
+our $MAX_RUNNING = 32;    # requests at the same time
+our $READ_SECS = 10;      # to receive a request
+our $GET_SECS = 60;       # to answer a read; a hung storage can block one for good
+our $AGENT = $ENV{EASYVISOR_AGENT} // File::Basename::dirname(Cwd::abs_path(__FILE__)) . '/easyvisor-agent';
+our $JSON;
+my $DONE;                 # tells the main process that a request has been answered
+
+# ---- What it may run ------------------------------------------------------------
+# Proxmox checks permissions for everything it offers, so this list isn't what
+# keeps users apart. It keeps out what doesn't fit one request and one answer
+# (consoles, uploads, downloads), and what hasn't been tried this way yet.
+my $NODE = qr{/nodes/[A-Za-z0-9][A-Za-z0-9-]*};
+my $GUEST = qr{$NODE/(?:qemu|lxc)/[1-9][0-9]{2,8}};
+my %ALLOWED = (
+    GET => [
+        qr{/version}, qr{/access/(?:domains|permissions)},
+        qr{/cluster/(?:resources|status|tasks|options|ceph/status|ha/resources|ha/status/current)},
+        qr{/storage}, qr{/nodes}, qr{$NODE/(?:status|tasks)},
+        qr{$NODE/tasks/UPID:[A-Za-z0-9:.\@!_\\-]+/(?:status|log)},
+        qr{$GUEST/(?:config|pending|snapshot|interfaces|status/current|rrddata)},
+    ],
+    POST => [
+        qr{/access/ticket},
+        qr{$GUEST/status/(?:start|stop|shutdown|reboot|reset|suspend|resume)},
+    ],
+);
+
+sub allowed {
+    my ($method, $path) = @_;
+    return scalar grep { $path =~ /\A$_\z/ } @{ $ALLOWED{$method} // [] };
+}
+
+# Returns the request, or dies with what is wrong with it.
+sub parse {
+    my ($line) = @_;
+    my $r = eval { $JSON->decode($line) };
+    die "That isn't a request.\n" if ref($r) ne 'HASH';
+    return $r if $r->{hello};
+    for my $k (defined($r->{do}) ? qw(do node ip) : qw(method path ip)) {
+        die "The request has no valid $k.\n" if !defined($r->{$k}) || ref($r->{$k}) || $r->{$k} eq '';
+    }
+    for my $k (qw(ticket token)) {
+        die "The request has no valid $k.\n" if ref($r->{$k});
+    }
+    $r->{params} //= {};
+    die "The request has no valid params.\n" if ref($r->{params}) ne 'HASH';
+    return $r if defined($r->{do});    # these check their values themselves
+    for my $v (values %{ $r->{params} }) {
+        die "The request has no valid params.\n" if !defined($v) || grep { !defined($_) || ref($_) } ref($v) eq 'ARRAY' ? @$v : ($v);
+    }
+    return $r;
+}
+
+# ---- Running Proxmox's code -----------------------------------------------------
+# PVE::HTTPServer is what pvedaemon itself uses: auth_handler checks the ticket,
+# rest_handler finds the call, checks permissions and values, and runs it. Only
+# those two are used, without its network server.
+
+sub handler {
+    my ($atfork) = @_;
+    my $env = PVE::RPCEnvironment->init('priv', atfork => $atfork);
+    return bless { rpcenv => $env }, 'PVE::HTTPServer';
+}
+
+sub failure {
+    my ($err, $status) = @_;
+    my $e = ref($err) && eval { $err->isa('PVE::Exception') } ? $err : undef;
+    my $msg = $e ? $e->{msg} : "$err";
+    chomp($msg //= '');
+    # A fault inside Proxmox isn't a refused login: answering 401 would sign the user out.
+    return { status => int($e ? $e->{code} || 500 : $status), body => { data => undef, message => $msg, $e && $e->{errors} ? (errors => $e->{errors}) : () } };
+}
+
+# Who is asking, or dies with why they may not.
+sub signed_in {
+    my ($h, $r, $method, $path) = @_;
+    my $a = $h->auth_handler($method, $path, $r->{ticket}, $r->{token}, undef, $r->{ip});
+    # Proxmox leaves the write token to pveproxy, and skips it in a program that
+    # runs as root. There is no pveproxy here, so this is the only check against
+    # another website sending changes through the user's browser.
+    if ($method ne 'GET' && $path ne '/access/ticket') {
+        die "No user\n" if !defined($a->{userid});
+        die "No write token\n" if !defined($r->{token}) || $r->{token} eq '';
+        PVE::AccessControl::verify_csrf_prevention_token($a->{userid}, $r->{token});
+    }
+    return $a;
+}
+
+sub run {
+    my ($r, $atfork) = @_;
+    my ($method, $path) = @$r{qw(method path)};
+    return { unlisted => \1 } if !allowed($method, $path);
+
+    my $h = handler($atfork);
+    my $auth = eval { signed_in($h, $r, $method, $path) };
+    return failure($@ || 'Authentication failed!', 401) if !$auth;
+
+    my $res = eval { $h->rest_handler($r->{ip}, $method, $path, $auth, $r->{params}) };
+    return failure($@ || 'No answer', 500) if ref($res) ne 'HASH';
+    return { elsewhere => $res->{proxynode} // $res->{proxy} } if $res->{proxy};
+
+    my $status = int($res->{status} || 500);
+    my $body = { data => $res->{data} };
+    for my $k (qw(total changes errors)) { $body->{$k} = $res->{$k} if defined($res->{$k}); }
+    if ($status >= 400) {
+        $body->{message} = $res->{message} // '';
+        chomp($body->{message});
+    }
+    # What was asked and by whom, never the values: they can hold passwords.
+    print STDERR "$method $path for " . ($auth->{userid} // 'nobody yet') . " from $r->{ip}: $status\n" if $method ne 'GET';
+    return { status => $status, body => $body };
+}
+
+# ---- What Proxmox doesn't offer ----------------------------------------------------
+# Unlocking a container, checking its filesystem and the rest of what Easyvisor's
+# agent does. It is the agent's own code, from the copy next to this program, so
+# nobody has to start an agent on this node. It is loaded for each request, in that
+# request's process: a newer copy counts at once, and none is needed to start.
+
+sub node_name { my $n = (POSIX::uname())[1]; $n =~ s/\..*//; return $n; }
+
+# Loads the agent's code. False without a copy; dies if others than root could have changed it.
+sub load_agent {
+    return 0 if !-e $AGENT;
+    for my $f ($AGENT, File::Basename::dirname($AGENT)) {
+        my @st = stat($f);
+        die "Others than root can change $f, so it isn't used.\n" if !@st || $st[4] != 0 || $st[2] & 022;
+    }
+    require $AGENT;
+    { no warnings 'once'; $EasyvisorAgent::SELF = $AGENT; }    # it starts itself for longer work
+    return 1;
+}
+
+sub hello {
+    my $there = eval { load_agent() };
+    print STDERR $@ if $@;
+    no warnings 'once';
+    return { status => 200, body => { node => node_name(), agent => $there ? $EasyvisorAgent::VERSION : undef,
+        actions => [$there ? sort keys %EasyvisorAgent::ACTIONS : ()] } };
+}
+
+sub do_action {
+    my ($r, $atfork) = @_;
+    # Any path that needs a login makes Proxmox's code check the ticket.
+    my $auth = eval { signed_in(handler($atfork), $r, 'POST', '/easyvisor') };
+    return failure($@ || 'Authentication failed!', 401) if !$auth;
+    # Proxmox has no permission for these, so only the user who may do everything gets them.
+    return failure("Only root\@pam can do this.", 403) if $auth->{userid} ne 'root@pam';
+    # Behind a load balancer, a request can end up on another node than the page thinks.
+    my $here = node_name();
+    return failure("This is $here, not $r->{node}, so nothing was done.", 409) if $r->{node} ne $here;
+
+    my $there = eval { load_agent() };
+    return failure($@, 500) if $@;
+    no warnings 'once';
+    my $action = $there ? $EasyvisorAgent::ACTIONS{ $r->{do} } : undef;
+    return failure("Easyvisor's web server on $here can't do that.", 501) if !$action;
+
+    # What a root login would have; the service has none of it.
+    local @ENV{qw(HOME USER LOGNAME SHELL)} = ('/root', 'root', 'root', '/bin/bash');
+    chdir('/root');
+    my $out = eval { $action->($r->{params}) };
+    my $err = $@;
+    # The values can hold passwords, so only which action it was.
+    print STDERR "$r->{do} for $auth->{userid} from $r->{ip}: " . ($err ? 'failed' : 'done') . "\n";
+    return failure($err, 500) if $err;
+    return { status => 200, body => { data => $out } };
+}
+
+# ---- Serving --------------------------------------------------------------------
+
+sub put_all {
+    my ($fh, $data) = @_;
+    while (length $data) {
+        my $n = syswrite($fh, $data);
+        if (!defined $n) { next if $!{EINTR}; return; }
+        substr($data, 0, $n, '');
+    }
+}
+
+sub read_line {
+    my ($fh) = @_;
+    my $buf = '';
+    while ($buf !~ /\n/) {
+        my $n = sysread($fh, $buf, 65536, length $buf);
+        if (!defined $n) { next if $!{EINTR}; return; }
+        return if !$n;
+        die "That request is too large.\n" if length($buf) > $MAX_REQUEST;
+    }
+    return $buf;
+}
+
+sub serve_one {
+    my ($conn) = @_;
+    local $SIG{ALRM} = 'DEFAULT';    # ends this process, and with it the connection
+    alarm($READ_SECS);
+    my $answer = eval {
+        my $line = read_line($conn);
+        return if !defined $line;
+        my $r = parse($line);
+        alarm($r->{hello} || ($r->{method} // '') eq 'GET' ? $GET_SECS : 0);
+        # A task goes on after this request, so it must let go of the connection,
+        # or the web server would wait for the task instead of the answer.
+        my $let_go = sub { close($conn) };
+        $r->{hello} ? hello() : defined($r->{do}) ? do_action($r, $let_go) : run($r, $let_go);
+    };
+    $answer = failure($@, 400) if $@;
+    return if !$answer;
+    # Printing a number, as the log line does, can turn it into text in the JSON.
+    $answer->{status} = 0 + $answer->{status} if $answer->{status};
+    my $out = eval { $JSON->encode($answer) } // $JSON->encode(failure("Easyvisor can't pass on this answer.", 500));
+    put_all($conn, $out);
+    close($conn);
+    alarm(0);
+    my $upid = $answer->{status} && $answer->{status} == 200 ? $answer->{body}{data} : undef;
+    follow($1) if defined($upid) && !ref($upid) && $upid =~ /\AUPID:[^:]+:([0-9A-F]{8,}):/;
+}
+
+# Proxmox records the end of a task ("end task" in the cluster's log, and the task
+# list right away) in the process that started it, so stay until it has ended.
+sub follow {
+    my ($hex) = @_;
+    my $pid = hex($hex);
+    my $reap = $SIG{CHLD};
+    return if ref($reap) ne 'CODE';
+    print $DONE pack('N', $$);    # this request no longer counts as running
+    # Proxmox leaves this to AnyEvent's loop if one is in use, and none runs here.
+    no warnings 'once';
+    local $AnyEvent::MODEL = undef;
+    while (kill(0, $pid)) { sleep(2); $reap->(); }
+}
+
+sub load {
+    require JSON::PP;
+    # JSON::XS, through JSON, is what Proxmox uses itself. JSON::PP is slower but always there.
+    $JSON = (eval { require JSON; JSON->new } || JSON::PP->new)->utf8->allow_nonref;
+    # Loaded once, before the first request, so each request starts right away.
+    require PVE::RPCEnvironment;
+    require PVE::AccessControl;
+    require PVE::API2;
+    require PVE::HTTPServer;
+}
+
+sub listen_on {
+    my ($path, $group) = @_;
+    my $gid = getgrnam($group) // die "There is no group '$group'.\n";
+    unlink $path;
+    my $old = umask(0177);
+    my $s = IO::Socket::UNIX->new(Local => $path, Listen => 64) or die "Can't listen on $path: $!\n";
+    umask($old);
+    chown(-1, $gid, $path) or die "Can't give $path to group '$group': $!\n";
+    chmod(0660, $path) or die "Can't set the mode of $path: $!\n";
+    return $s;
+}
+
+sub serve {
+    my ($sock) = @_;
+    my (%running, $stop);
+    pipe(my $done, $DONE) or die "Can't make a pipe: $!\n";
+    $DONE->autoflush(1);
+    $done->blocking(0);
+    my $reap = sub {
+        while (sysread($done, my $n, 4)) { delete $running{ unpack('N', $n) }; }
+        while ((my $pid = waitpid(-1, POSIX::WNOHANG())) > 0) { delete $running{$pid}; }
+    };
+    local $SIG{CHLD} = sub { };    # only to wake select()
+    local $SIG{PIPE} = 'IGNORE';
+    local ($SIG{TERM}, $SIG{INT}) = (sub { $stop = 1 }) x 2;
+    while (!$stop) {
+        # Not for good: a signal that arrives just before this doesn't wake it.
+        vec(my $ready = '', fileno($sock), 1) = 1;
+        my $conn = select($ready, undef, undef, 1) > 0 ? $sock->accept : undef;
+        $reap->();
+        next if !$conn;
+        if (keys %running >= $MAX_RUNNING) {
+            put_all($conn, $JSON->encode(failure('Too many requests are running. Try again in a moment.', 503)));
+            close $conn;
+            next;
+        }
+        my $pid = fork();
+        if (!defined $pid) { warn "Can't start a request: $!\n"; close $conn; next; }
+        if (!$pid) {
+            close $sock;
+            $SIG{$_} = 'DEFAULT' for qw(CHLD TERM INT);
+            serve_one($conn);
+            POSIX::_exit(0);
+        }
+        $running{$pid} = 1;
+        close $conn;
+    }
+}
+
+sub main {
+    my ($path, $group) = @_;
+    die "Usage: easyvisor-runner SOCKET [GROUP]\n" if !defined $path;
+    die "easyvisor-runner needs root.\n" if $> != 0;
+    delete @ENV{qw(IFS CDPATH ENV BASH_ENV)};
+    $ENV{PATH} = '/sbin:/bin:/usr/sbin:/usr/bin';
+    load();
+    my $sock = listen_on($path, $group // 'www-data');
+    print STDERR "Easyvisor runner $VERSION is ready\n";
+    serve($sock);
+    unlink $path;
+}
+
+main(@ARGV) if !caller;
+1;

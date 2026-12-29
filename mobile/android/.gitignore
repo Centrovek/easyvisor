@@ -1,0 +1,7 @@
+.gradle/
+build/
+local.properties
+.idea/
+# keys never belong in the repository
+*.jks
+*.keystore

@@ -1,0 +1,8 @@
+# Settings of Easyvisor's web server. After a change: systemctl restart easyvisor-web
+# Who may connect is set in /etc/default/pveproxy, together with Proxmox's own web service.
+
+# Address and port. ":8011" is every address of this node, "192.0.2.10:8011" only that one.
+#LISTEN=:8011
+
+# Proxmox's own web service on this node, for what Easyvisor's server can't do yet. Empty: do without it.
+#FALLBACK=https://127.0.0.1:8006

@@ -1,0 +1,17 @@
+[Unit]
+Description=Easyvisor runner (runs Proxmox VE's own code for the Easyvisor web server)
+Wants=pve-cluster.service
+After=pve-cluster.service
+
+[Service]
+ExecStart=/opt/easyvisor/easyvisor-runner /run/easyvisor-web/runner.sock www-data
+Restart=on-failure
+RestartSec=5
+# Not /run/easyvisor: that is the agent's, and systemd empties this folder when the service stops.
+RuntimeDirectory=easyvisor-web
+# Tasks it started (backups, migrations) go on when it stops or restarts.
+KillMode=process
+# No sandbox: guests and tasks started here would inherit it.
+
+[Install]
+WantedBy=multi-user.target

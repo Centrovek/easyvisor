@@ -1,0 +1,16 @@
+{
+  "name": "High contrast",
+  "description": "Black and white with strong colours and borders, for low vision",
+  "tokens": {
+    "bg": "#000000", "panel": "#000000", "panel2": "#111111", "line": "#8a8a8a",
+    "text": "#ffffff", "mute": "#d0d0d0", "acc": "#5cb8ff", "on-acc": "#08111d", "acc2": "#c49bff",
+    "chart-1": "#5cb8ff", "chart-2": "#ff9a5c", "chart-3": "#3dffc8", "chart-4": "#c49bff",
+    "ok": "#3dff9e", "warn": "#ffd23d", "bad": "#ff5c5c",
+    "ok-text": "#3dff9e", "warn-text": "#ffd23d", "bad-text": "#ff8080", "bad-bg": "#3d0000",
+    "row-line": "#ffffff33", "row-hover": "#ffffff1f", "hover": "#ffffff2e",
+    "run-bg": "#003d20", "run-fg": "#7dffbf", "move-bg": "#00264d", "move-fg": "#9cd2ff",
+    "stop-bg": "#2b2b2b", "stop-fg": "#e0e0e0",
+    "vm-bg": "#003366", "vm-fg": "#bfe0ff", "ct-bg": "#4d0059", "ct-fg": "#ffc2ff",
+    "fs": "15px"
+  }
+}

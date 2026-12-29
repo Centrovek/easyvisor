@@ -1,0 +1,9 @@
+{
+  "name": "Midnight",
+  "description": "Deep blue, softer than the standard dark",
+  "tokens": {
+    "bg": "#0b1020", "panel": "#121a2e", "panel2": "#1a2440", "line": "#26324f",
+    "text": "#e4e9f5", "mute": "#8d98b3", "acc": "#6aa8ff", "on-acc": "#08111d", "acc2": "#a78bfa",
+    "term-bg": "#070b16", "r": "12px", "r-sm": "8px"
+  }
+}

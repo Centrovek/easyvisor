@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="intro">Vos serveurs Proxmox VE. Un seul nœud suffit pour tout son cluster.</string>
+    <string name="alpha">Version alpha non testée. Essayez-la d’abord avec un serveur de test.</string>
+    <string name="add_server">Ajouter un serveur</string>
+    <string name="address_hint">Adresse, par exemple 10.0.0.10</string>
+    <string name="name_hint">Nom (facultatif)</string>
+    <string name="connect">Se connecter</string>
+    <string name="connecting">Connexion à %1$s…</string>
+    <string name="cancel">Annuler</string>
+    <string name="save">Enregistrer</string>
+    <string name="back">Retour</string>
+    <string name="rename">Renommer</string>
+    <string name="remove">Retirer</string>
+    <string name="remove_title">Retirer %1$s ?</string>
+    <string name="remove_text">Seule cette application l’oublie, avec sa connexion et son certificat. Rien ne change sur le serveur.</string>
+    <string name="more_for">Plus pour %1$s</string>
+    <string name="not_added">Non ajouté</string>
+    <string name="bad_address">Cette adresse n’est pas utilisable. Il faut un nom ou une adresse IP ; les connexions passent toujours par HTTPS.</string>
+    <string name="no_answer">%1$s ne répond pas. Vérifiez l’adresse et que ce téléphone est sur le même réseau ou VPN.</string>
+    <string name="no_https">%1$s répond, mais pas en HTTPS.</string>
+    <string name="not_proxmox">%1$s répond, mais ce n’est pas Proxmox VE.</string>
+    <string name="trust_title">Est-ce votre serveur ?</string>
+    <string name="trust_text">Ce téléphone ne connaît pas le certificat de %1$s. C’est normal pour Proxmox VE, qui crée les siens. Comparez cette empreinte SHA-256 avec celle du serveur (Système, Certificats, pve-ssl.pem) et ne l’acceptez que si elles sont identiques.</string>
+    <string name="changed_title">Le certificat a changé</string>
+    <string name="changed_text">%1$s présente un autre certificat que celui accepté. Cela arrive quand Proxmox VE le renouvelle, après une réinstallation, ou quand quelqu’un d’autre répond à sa place. Comparez cette empreinte SHA-256 avec celle du serveur avant de l’accepter.</string>
+    <string name="cert_until">Valable jusqu’au %1$s</string>
+    <string name="trust">Identique</string>
+    <string name="saving">Enregistrement…</string>
+    <string name="saved">Enregistré</string>
+    <string name="not_saved">Non enregistré : %1$s</string>
+    <string name="no_app">Aucune application de ce téléphone ne peut le faire.</string>
+    <string name="old_webview">Android System WebView est trop ancien pour Easyvisor. Mettez-le à jour dans le Play Store, puis rouvrez l’application.</string>
+</resources>

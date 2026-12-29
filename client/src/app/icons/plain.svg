@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+<!-- Easyvisor's icon: only the E, after the transition. The other one is first-look.svg. -->
+<defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x2="128" y2="128"><stop stop-color="#4f9cf9"/><stop offset="1" stop-color="#8b5cf6"/></linearGradient></defs>
+<rect width="128" height="128" rx="30" fill="url(#g)"/>
+<g transform="translate(6)"><path fill="#fff" d="M27 18H87.5A6.5 6.5 0 0 1 94 24.5V29.5A6.5 6.5 0 0 1 87.5 36H41V55H79.5A6.5 6.5 0 0 1 86 61.5V66.5A6.5 6.5 0 0 1 79.5 73H41V92H87.5A6.5 6.5 0 0 1 94 98.5V103.5A6.5 6.5 0 0 1 87.5 110H27A5 5 0 0 1 22 105V23A5 5 0 0 1 27 18Z"/><circle cx="85.5" cy="27" r="4.7" fill="#ee7a0a"/><circle cx="77.5" cy="64" r="4.7" fill="#8b5cf6"/><circle cx="85.5" cy="101" r="4.7" fill="#3b82f6"/></g>
+</svg>

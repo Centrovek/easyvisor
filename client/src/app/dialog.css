@@ -1,0 +1,72 @@
+/* Every dialog (Modal.svelte). The rules are in docs/DESIGN-STANDARDS.md, "Dialogs".
+   d- classes style what goes inside one, so no dialog brings styles of its own for these. */
+.ev-dlg{position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;margin:0;padding:0;border:0;overflow:hidden;background:var(--scrim);color:var(--text);outline:0}
+.ev-dlg[open]{display:grid;place-items:center}
+.ev-dlg::backdrop{background:none}
+.ev-dlg.cover{background:color-mix(in srgb,var(--bg) 92%,transparent)}
+.ev-dlg-box{display:flex;flex-direction:column;max-width:calc(100vw - 32px);max-height:calc(100vh - 48px);max-height:calc(100dvh - 48px);background:var(--panel);border:1px solid var(--line);border-radius:var(--r);box-shadow:0 12px 40px var(--shadow);overflow:hidden}
+.ev-dlg-box.s{width:var(--dlg-s-w)}.ev-dlg-box.m{width:var(--dlg-m-w)}.ev-dlg-box.l{width:var(--dlg-l-w)}
+
+/* the frame: title, what scrolls, error, buttons */
+.ev-dlg-box>header{all:unset;display:flex;align-items:flex-start;gap:12px;padding:14px 12px 12px 18px;border-bottom:1px solid var(--line);flex:none}
+.ev-dlg-title{flex:1;min-width:0}
+.ev-dlg-pic{flex:none;width:44px;height:44px;margin:0 2px 0 -4px;align-self:center}
+.ev-dlg-pic + .ev-dlg-title{align-self:center}
+.ev-dlg-title h2{margin:0;font-size:16px;font-weight:600;line-height:1.4;overflow-wrap:anywhere}
+.ev-dlg-title small{display:block;margin-top:2px;color:var(--mute);font-size:var(--fs-sm);overflow-wrap:anywhere}
+.ev-dlg-x{flex:none;width:28px;height:28px;margin-top:-3px;border:0;border-radius:var(--r-sm);background:none;color:var(--mute);font-size:20px;line-height:1;cursor:pointer}
+.ev-dlg-x:hover{background:var(--hover);color:var(--text)}
+.ev-dlg-x:disabled{opacity:.35;cursor:not-allowed}
+.ev-dlg-body{flex:1 1 auto;min-height:0;overflow:auto;overscroll-behavior:contain;padding:14px 18px}
+.ev-dlg-body>:first-child{margin-top:0}.ev-dlg-body>:last-child{margin-bottom:0}
+.ev-dlg-err{flex:none;max-height:30vh;overflow:auto;padding:9px 18px;border-top:1px solid var(--bad);background:color-mix(in srgb,var(--bad) 12%,var(--panel));color:var(--bad-text);font-size:var(--fs-sm);overflow-wrap:anywhere}
+.ev-dlg-err small{display:block;margin-top:3px;color:var(--mute)}
+/* one line of a fixed height, so the dialog doesn't grow and shrink with the text */
+.ev-dlg-status{flex:none;height:26px;padding:0 18px;line-height:26px;color:var(--mute);font-size:var(--fs-sm);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* as high as an outlined one, so the row keeps its height when that goes */
+.ev-dlg-box>footer .btn:not(.g){border:1px solid transparent}
+.ev-dlg-box>footer{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px;padding:12px 18px;border-top:1px solid var(--line);flex:none}
+.ev-dlg-left{display:flex;align-items:center;gap:8px;margin-right:auto;min-width:0;color:var(--mute);font-size:var(--fs-sm)}
+.ev-dlg-left .btn{font-size:var(--fs)}
+.ev-dlg :focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+
+/* text */
+.ev-dlg p{margin:0 0 10px;line-height:1.5;overflow-wrap:anywhere}
+.ev-dlg p>small{display:block;margin-top:6px}
+.ev-dlg h3{margin:16px 0 6px;font-size:13px;font-weight:600;color:var(--mute)}
+.d-mute,.ev-dlg small{color:var(--mute)}
+.d-lnk{background:none;border:0;padding:0;color:var(--acc);font:inherit;cursor:pointer;text-align:left}
+.ev-dlg .note{border-left-color:var(--warn);background:color-mix(in srgb,var(--warn) 14%,var(--panel));color:var(--warn-text);border-radius:var(--r-sm);overflow-wrap:anywhere}
+/* what matters before saying yes: plain, w = look at this, b = bad */
+.d-facts{margin:4px 0 10px;padding:0;list-style:none}
+.d-facts>li{position:relative;padding:4px 0 4px 18px;font-size:13px;color:var(--mute);overflow-wrap:anywhere}
+.d-facts>li::before{content:"";position:absolute;left:4px;top:10px;width:6px;height:6px;border-radius:50%;background:currentColor}
+.d-facts>li.w{color:var(--warn-text)}.d-facts>li.w::before{background:var(--warn)}
+.d-facts>li.b{color:var(--bad-text)}.d-facts>li.b::before{background:var(--bad)}
+/* logs, output, commands and secrets */
+.d-code{display:block;margin:8px 0;padding:10px;background:var(--panel2);border:1px solid var(--line);border-radius:var(--r-sm);font:12px/1.5 var(--font-mono);white-space:pre-wrap;overflow-wrap:anywhere}
+.d-code.secret{user-select:all}
+
+/* fields */
+.d-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.d-wide{grid-column:1/-1}
+.d-fld{display:flex;flex-direction:column;gap:4px;min-width:0;font-size:var(--fs-sm);color:var(--mute)}
+.d-fld+.d-fld:not(.d-grid>*){margin-top:12px}
+.d-chk{display:flex;align-items:flex-start;gap:8px;min-width:0;color:var(--text);cursor:pointer}
+.d-chk small{display:block}
+.d-fld small,.d-chk small{font-size:11px}
+.d-req{color:var(--bad);margin-left:2px}
+.ev-dlg .d-bad{color:var(--bad-text)}.ev-dlg .d-good{color:var(--ok-text)}
+.ev-dlg input:not([type=checkbox],[type=radio]),.ev-dlg select,.ev-dlg textarea{height:32px;min-width:0;padding:0 8px;background:var(--panel2);border:1px solid var(--line);border-radius:var(--r-sm);color:var(--text);font:inherit;font-size:var(--fs)}
+.ev-dlg input[type=checkbox]{margin:3px 0 0;flex:none;accent-color:var(--acc)}
+.ev-dlg textarea{height:auto;padding:6px 8px;font-family:var(--font-mono);font-size:12px;resize:vertical}
+.ev-dlg input[type=color]{width:60px;padding:2px 4px}
+.ev-dlg input[type=file]{height:auto;padding:5px 8px}
+
+@media (max-width:560px){
+  .ev-dlg-box{max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);max-height:calc(100dvh - 16px)}
+  .ev-dlg-box.s,.ev-dlg-box.m,.ev-dlg-box.l{width:100%}
+  .d-grid{grid-template-columns:1fr}
+  /* smaller ones make phones zoom in on the field */
+  .ev-dlg input:not([type=checkbox],[type=radio]),.ev-dlg select{font-size:16px;height:36px}
+}
