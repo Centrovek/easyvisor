@@ -105,6 +105,29 @@ On a computer with Debian or Ubuntu, Git, zip, Node.js 22 and Go 1.27 or later, 
 
 ## How it works
 
+There are three ways to use it. They show the same pages, and differ in how those reach Proxmox VE:
+
+![Easyvisor's three working modes. The plugin does everything through Proxmox's web server on port 8006. With the agent, extra tasks go through a shell of that same web server to the agent. Easyvisor's own web server on port 8011 goes around it, but still uses it for most settings, uploads, consoles and other nodes.](docs/working-modes.png)
+
+| | 1. Plugin | 2. Plugin with agent | 3. Own web server |
+|---|---|---|---|
+| What you install | An extension in your browser | The extension, and a small file on the node. Easyvisor asks before it puts it there | A package on the node |
+| Where you open it | Proxmox's address, port 8006 | Proxmox's address, port 8006 | Its own address, port 8011 |
+| Browsers | Chrome, Edge, Brave and similar | Chrome, Edge, Brave and similar | Any |
+| Everyday work: VMs, containers, storage, backups, network, firewall, Ceph | ✓ | ✓ | ✓ |
+| Consoles and shells | ✓ | ✓ | ✓ |
+| Own pages, themes, live graphs, four languages | ✓ | ✓ | ✓ |
+| Community scripts | In a shell you watch | ✓ As a task that goes on by itself * | ✓ As a task that goes on by itself * |
+| Unlock a container, check its filesystem | Gives you the command to run | ✓ With a button * | ✓ With a button * |
+| Shells that stay after you close the page | No | ✓ * | ✓ * |
+| Upgrade all nodes, one after another | No | ✓ * | ✓ * |
+| Rebuild a node after reinstalling it | No | ✓ * | ✓ * |
+| Extra tasks (*) on other nodes | No | ✓ With the agent there | ✓ With the agent there |
+| Works while Proxmox's web server is down | No | No | Basics only: sign in, dashboard, start and stop guests on its own node |
+| Tried on real servers | Not yet | The agent yes, the plugin not yet | Yes, on the test cluster |
+
+\* Only when signed in as `root@pam`. The Android app works like mode 1.
+
 Easyvisor's web server runs on a Proxmox VE node, on a port of its own (8011). You sign in with your Proxmox account, and
 Proxmox still checks every permission. No Proxmox file is changed, and the standard interface stays available on port 8006.
 It has two parts: `server/web/` (Go) answers the browser without root rights, and `server/runner/` (Perl) runs as root and uses
