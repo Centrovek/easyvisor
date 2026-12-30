@@ -51,12 +51,13 @@ and sign-in through OpenID.
 ## Installing
 
 Everything is on the [releases page](https://github.com/Centrovek/easyvisor/releases). Pick one of the first two; the agent comes
-with both:
+with both. For a phone, take the Android app, with or without the others:
 
 | Download | What it is | Take it when |
 |---|---|---|
 | `easyvisor_<version>_amd64.deb` | The web server, with the agent | You want Easyvisor at an address of its own. **Start with this one** |
 | `easyvisor-extension_<version>.zip` | The plugin, a browser extension | You don't want to install anything on the nodes. Not yet tried on a real server |
+| `easyvisor-android-<version>.apk` | The Android app | You want the same pages on a phone. Not yet tried on a real cluster |
 | `easyvisor-agent_<version>` | The agent alone, a small helper for a node | You want to read it, or put it on a node by hand. Most people don't need it |
 
 ### Web server
@@ -92,6 +93,19 @@ Brave, and isn't in their stores, so you load it yourself:
 4. Sign in to Proxmox VE on port 8006, press the extension's icon, then **Allow and connect**. It stays off on every other site.
 
 **Update:** replace the files in the folder and press the reload arrow on the extension's card. **Remove:** press **Remove** there.
+
+### Android app
+
+**It is untested:** it passed an automated test on an emulated phone, and was never checked against a real cluster. You need
+Android 10 or newer. Nothing has to be installed on the nodes.
+
+1. On the phone, download [easyvisor-android-0.1.1-alpha.apk](https://github.com/Centrovek/easyvisor/releases/download/v0.4.0-alpha1/easyvisor-android-0.1.1-alpha.apk)
+   and open it. Android asks whether your browser may install apps; allow it, and turn that off again afterwards.
+2. Press **Add a server** and type its address, such as `192.0.2.10`.
+3. Compare the certificate fingerprint that the app shows with the server's, then accept it and sign in.
+
+**Update:** open the newer file, it installs over the old one. **Remove:** like any other app. How it works, how to build it and its
+limits are in [mobile/README.md](mobile/README.md).
 
 ### Agent
 
@@ -159,11 +173,6 @@ go -C spike/proxy run . -upstream https://<node>:8006 -app ../../client/dist/web
 ```
 
 Then open `http://127.0.0.1:8010/easyvisor/app/`. It works on the node you name, so the risks are the same.
-
-## The Android app
-
-It shows the same pages for the servers you add, and nothing has to be installed on them. How it works, how to build it and
-its limits are in [mobile/README.md](mobile/README.md).
 
 ## Reporting a problem
 
