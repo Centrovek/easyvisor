@@ -22,3 +22,21 @@ adb shell am instrument -w -e node 10.0.2.2:8006 -e print "$print" -e print2 "$p
 adb pull /sdcard/Android/data/com.centrovek.easyvisor.test/files/. out/ || true
 adb logcat -d > out/logcat.txt
 grep -q '^OK (' out/result.txt || { grep -E 'ANR in|Displayed|AndroidRuntime|chromium|TestRunner|cr_' out/logcat.txt | tail -80; tail -20 out/node.log; exit 1; }
+
+# the release build, which the tests above can't drive: does it install, start and show its first page?
+if [ -f "$apk/release/app-release.apk" ]; then
+  adb install "$apk/release/app-release.apk"
+  adb shell am start -W -n com.centrovek.easyvisor/.ServersActivity
+  for i in $(seq 10); do
+    sleep 3
+    adb shell uiautomator dump /sdcard/release.xml > /dev/null 2>&1 || true
+    shown=$(adb shell cat /sdcard/release.xml 2> /dev/null || true)
+    if [[ $shown == *'package="com.centrovek.easyvisor"'* && $shown == *'Add a server'* ]]; then
+      adb exec-out screencap -p > out/release.png
+      echo "The release starts."
+      exit 0
+    fi
+  done
+  adb logcat -d | grep -E 'AndroidRuntime|ActivityManager' | tail -40
+  echo "The release did not show its first page."; exit 1
+fi

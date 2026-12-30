@@ -51,18 +51,20 @@ old test build first when it came from another computer. Each run on GitHub coun
 ### A signed release
 
 The key is not in the repository and must never be. Whoever has it can make updates that phones accept as Easyvisor, and
-without it no update installs over an earlier release. So make it once, on your own computer, and keep a copy of the file
-and its password in a safe place:
+without it no update installs over an earlier release. So make it once, on your own computer (it needs `openssl`, and `gh`
+signed in to GitHub):
 
 ```sh
-keytool -genkeypair -keystore easyvisor-release.jks -alias easyvisor -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=Easyvisor"
+mobile/release-key.sh Centrovek/easyvisor
 ```
 
+It asks for a new password, puts the key in `~/easyvisor-key/easyvisor-release.p12`, and saves both as secrets of that repository
+(`ANDROID_KEYSTORE` and `ANDROID_KEYSTORE_PASSWORD`). Keep a copy of the file and its password in a safe place.
+
+- **On GitHub:** run the workflow "Android app" by hand on `main`. The signed APK, `easyvisor-android-<version>.apk`, is kept with that
+  run. Always use the same repository: the version is the number of the run, and phones refuse a lower one.
 - **On your computer:** set `EASYVISOR_KEYSTORE` to the file's full path and `EASYVISOR_KEYSTORE_PASSWORD` to its password, then run
   `./gradlew assembleRelease`. Without them the release is built unsigned, and phones refuse it.
-- **On GitHub:** add two secrets to the repository (Settings, Secrets and variables, Actions): `ANDROID_KEYSTORE`, the output of
-  `base64 -w0 easyvisor-release.jks`, and `ANDROID_KEYSTORE_PASSWORD`. Then run the workflow "Android app" by hand on `main`.
-  The signed APK is kept with that run.
 
 `targetSdk` stays at 36 for now: apps built for Android 17 have to ask for access to the local network.
 
