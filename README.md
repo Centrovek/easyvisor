@@ -10,6 +10,15 @@ standard Proxmox VE API and doesn't replace or change the hypervisor itself.
 > Easyvisor is an independent project. It is not affiliated with or endorsed by Proxmox Server Solutions GmbH.
 > Proxmox® is a registered trademark of Proxmox Server Solutions GmbH.
 
+<!-- HUMAN-ONLY:START — written by hand. AI tools must not edit anything between these markers. -->
+## Hello, Welcome to Easyvisor
+This entire repository and for that matter all of my repositories are entirely coded using AI. This section is the only section written by hand. I've created this project based on my frustrations with Proxmox. While I love all the features it has and that its made available to us for free. I find that its UI is lacking especially for someone using it for their homelab. I've spent days working with AI on this project to get it to feel right. I've been using it for a few weeks now and I enjoy working with it far more then how proxmox. Please let me know of any issues and I'll take a look at fixing it. Since I feel that AI code is essentially built from everyone's code. I will be making most of what I make, available for free.
+
+Thanks for Visiting
+--- Centrovek
+Last update alpha 0.1
+<!-- HUMAN-ONLY:END -->
+
 ## Status: alpha
 
 This is an early version for people who like to try things. It is tested on one three-node test cluster with Proxmox VE 9.
